@@ -1,0 +1,300 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ContractDiff — OpenAPI 契约变更审查台</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Outfit:wght@400;500;600;700&display=swap"
+    rel="stylesheet"
+  />
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <div class="workbench">
+    <!-- Top Header & Risk Telemetry Bar -->
+    <header class="topbar">
+      <div class="topbar-brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M8 3H5a2 2 0 0 0-2 2v3" />
+            <path d="M21 8V5a2 2 0 0 0-2-2h-3" />
+            <path d="M3 16v3a2 2 0 0 0 2 2h3" />
+            <path d="M16 21h3a2 2 0 0 0 2-2v-3" />
+            <path d="M7 12h10" />
+            <path d="m14 9 3 3-3 3" />
+          </svg>
+        </div>
+        <div class="brand-copy">
+          <div class="brand-title-row">
+            <h1>ContractDiff</h1>
+            <span class="brand-tag">OpenAPI 3.x / JSON Schema</span>
+          </div>
+          <p class="brand-sub">本地零依赖语义契约审查、迁移检查表与 Mock 响应生成台</p>
+        </div>
+      </div>
+
+      <div class="topbar-status" aria-live="polite">
+        <div id="risk-badge" class="risk-badge risk-idle">
+          <span class="risk-dot" aria-hidden="true"></span>
+          <span class="risk-label">等待对比</span>
+          <span id="risk-score" class="risk-score mono">--</span>
+        </div>
+
+        <div class="metric-strip">
+          <div class="metric-item">
+            <span class="metric-key">Breaking</span>
+            <span id="count-breaking" class="metric-val mono text-danger">0</span>
+          </div>
+          <div class="metric-item">
+            <span class="metric-key">Warning</span>
+            <span id="count-warning" class="metric-val mono text-warn">0</span>
+          </div>
+          <div class="metric-item">
+            <span class="metric-key">Safe</span>
+            <span id="count-safe" class="metric-val mono text-safe">0</span>
+          </div>
+          <div class="metric-item">
+            <span class="metric-key">SemVer</span>
+            <span id="semver-badge" class="metric-val mono">--</span>
+          </div>
+        </div>
+
+        <div class="export-group">
+          <button id="btn-export-md" class="btn btn-ghost" type="button" disabled title="导出 Markdown 报告">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+              <polyline points="7 10 12 15 17 10" />
+              <line x1="12" y1="15" x2="12" y2="3" />
+            </svg>
+            <span>导出 Markdown</span>
+          </button>
+          <button id="btn-copy-md" class="btn btn-ghost" type="button" disabled title="复制 PR 评论格式 Markdown">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
+              <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+            </svg>
+            <span>复制 PR 报告</span>
+          </button>
+          <button id="btn-export-json" class="btn btn-ghost" type="button" disabled title="导出 JSON 报告">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+              <polyline points="14 2 14 8 20 8" />
+            </svg>
+            <span>导出 JSON</span>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <!-- Example Selector & Controls Strip -->
+    <section class="toolbar" aria-label="示例与对比控制">
+      <div class="examples-bar">
+        <span class="toolbar-label">内置示例</span>
+        <div id="examples-list" class="examples-pills" role="group" aria-label="内置契约示例"></div>
+      </div>
+
+      <div class="toolbar-controls">
+        <div class="control-block">
+          <label for="format-select" class="control-label">解析格式</label>
+          <select id="format-select" class="select-input mono">
+            <option value="auto" selected>Auto (YAML/JSON)</option>
+            <option value="yaml">YAML</option>
+            <option value="json">JSON</option>
+          </select>
+        </div>
+        <button id="btn-swap" class="btn btn-ghost" type="button" title="交换左右版本">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="17 1 21 5 17 9" />
+            <path d="M3 11V9a4 4 0 0 1 4-4h14" />
+            <polyline points="7 23 3 19 7 15" />
+            <path d="M21 13v2a4 4 0 0 1-4 4H3" />
+          </svg>
+          <span>对调 v1/v2</span>
+        </button>
+      </div>
+    </section>
+
+    <!-- Parse / Validation Error Banner -->
+    <div id="error-banner" class="error-banner hidden" role="alert" aria-live="assertive">
+      <div class="error-banner-icon" aria-hidden="true">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="10" />
+          <line x1="12" y1="8" x2="12" y2="12" />
+          <line x1="12" y1="16" x2="12.01" y2="16" />
+        </svg>
+      </div>
+      <div class="error-banner-body">
+        <div id="error-title" class="error-title">契约解析错误</div>
+        <div id="error-detail" class="error-detail mono"></div>
+      </div>
+      <button id="btn-dismiss-error" class="btn-icon" type="button" aria-label="关闭错误提示">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <line x1="18" y1="6" x2="6" y2="18" />
+          <line x1="6" y1="6" x2="18" y2="18" />
+        </svg>
+      </button>
+    </div>
+
+    <!-- Middle Dual Editor Workspace + Central Diff Action -->
+    <section class="editors-workspace" aria-label="契约版本编辑器">
+      <div class="editor-pane" id="pane-old">
+        <div class="pane-header">
+          <div class="pane-title-group">
+            <span class="version-pill version-old mono">OLD · v1</span>
+            <label for="editor-old" class="pane-label">基线契约 (Baseline)</label>
+            <span id="old-lines" class="line-meta mono">0 行</span>
+          </div>
+          <div class="pane-actions">
+            <label class="file-upload-btn" for="file-old">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                <polyline points="17 8 12 3 7 8" />
+                <line x1="12" y1="3" x2="12" y2="15" />
+              </svg>
+              <span>上传文件</span>
+            </label>
+            <input id="file-old" type="file" accept=".yaml,.yml,.json,.txt" class="sr-only" />
+            <button id="btn-clear-old" class="btn-text" type="button">清空</button>
+          </div>
+        </div>
+        <textarea
+          id="editor-old"
+          class="code-editor mono"
+          spellcheck="false"
+          placeholder="在此粘贴旧版 OpenAPI 3.x (YAML/JSON) 或 JSON Schema，或点击上方载入示例..."
+        ></textarea>
+      </div>
+
+      <div class="center-action-rail">
+        <button id="btn-run-diff" class="btn-primary" type="button">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polygon points="5 3 19 12 5 21 5 3" />
+          </svg>
+          <span>开始对比</span>
+          <kbd class="kbd mono">Ctrl+Enter</kbd>
+        </button>
+      </div>
+
+      <div class="editor-pane" id="pane-new">
+        <div class="pane-header">
+          <div class="pane-title-group">
+            <span class="version-pill version-new mono">NEW · v2</span>
+            <label for="editor-new" class="pane-label">候选契约 (Candidate)</label>
+            <span id="new-lines" class="line-meta mono">0 行</span>
+          </div>
+          <div class="pane-actions">
+            <label class="file-upload-btn" for="file-new">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                <polyline points="17 8 12 3 7 8" />
+                <line x1="12" y1="3" x2="12" y2="15" />
+              </svg>
+              <span>上传文件</span>
+            </label>
+            <input id="file-new" type="file" accept=".yaml,.yml,.json,.txt" class="sr-only" />
+            <button id="btn-clear-new" class="btn-text" type="button">清空</button>
+          </div>
+        </div>
+        <textarea
+          id="editor-new"
+          class="code-editor mono"
+          spellcheck="false"
+          placeholder="在此粘贴新版 OpenAPI 3.x (YAML/JSON) 或 JSON Schema..."
+        ></textarea>
+      </div>
+    </section>
+
+    <!-- Bottom Three-Column Asymmetric Results Console -->
+    <main class="results-grid" aria-label="审查结果工作台">
+      <!-- Column 1: Semantic Changes -->
+      <section class="result-pane" aria-labelledby="heading-changes">
+        <div class="result-pane-header">
+          <div>
+            <h2 id="heading-changes">语义变更清单</h2>
+            <p class="result-sub">按路径、参数、请求体与响应字段逐项分类</p>
+          </div>
+          <div class="filter-tabs" role="tablist" aria-label="按风险等级过滤">
+            <button class="filter-tab active" data-filter="all" type="button" role="tab" aria-selected="true">全部</button>
+            <button class="filter-tab" data-filter="breaking" type="button" role="tab" aria-selected="false">Breaking</button>
+            <button class="filter-tab" data-filter="warning" type="button" role="tab" aria-selected="false">Warning</button>
+            <button class="filter-tab" data-filter="safe" type="button" role="tab" aria-selected="false">Safe</button>
+          </div>
+        </div>
+        <div id="changes-container" class="result-body">
+          <div class="empty-state">
+            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 3v18" />
+              <path d="M5 8h4" />
+              <path d="M15 8h4" />
+              <path d="M5 16h4" />
+              <path d="M15 16h4" />
+            </svg>
+            <p class="empty-title">尚未执行契约对比</p>
+            <p class="empty-hint">选择上方内置示例或粘贴两版 OpenAPI 文档后，按 <kbd class="mono">Ctrl+Enter</kbd> 开始审查。</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- Column 2: Actionable Migration Checklist -->
+      <section class="result-pane" aria-labelledby="heading-migration">
+        <div class="result-pane-header">
+          <div>
+            <h2 id="heading-migration">迁移检查表</h2>
+            <p class="result-sub">客户端改法、兼容策略与 SemVer 建议</p>
+          </div>
+          <div class="checklist-progress mono">
+            <span id="checklist-done">0</span>/<span id="checklist-total">0</span> 已完成
+          </div>
+        </div>
+        <div id="migration-container" class="result-body">
+          <div class="empty-state">
+            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="9 11 12 14 22 4" />
+              <path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11" />
+            </svg>
+            <p class="empty-title">暂无待办迁移动作</p>
+            <p class="empty-hint">对比完成后，系统会为所有 Breaking 与 Warning 变更生成可勾选迁移项。</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- Column 3: v2 Mock JSON Preview -->
+      <section class="result-pane" aria-labelledby="heading-mock">
+        <div class="result-pane-header">
+          <div>
+            <h2 id="heading-mock">新版 Mock 响应</h2>
+            <p class="result-sub">基于 v2 响应 Schema 自动合成示例</p>
+          </div>
+          <div class="mock-controls">
+            <select id="mock-endpoint-select" class="select-input select-compact mono" aria-label="选择 Mock 端点" disabled>
+              <option value="">-- 无端点 --</option>
+            </select>
+            <button id="btn-copy-mock" class="btn btn-ghost btn-compact" type="button" disabled>
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
+                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+              </svg>
+              <span>复制 JSON</span>
+            </button>
+          </div>
+        </div>
+        <div id="mock-container" class="result-body">
+          <div class="empty-state">
+            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="16 18 22 12 16 6" />
+              <polyline points="8 6 2 12 8 18" />
+            </svg>
+            <p class="empty-title">等待生成 Mock 示例</p>
+            <p class="empty-hint">自动识别 $ref、enum、format 与 nested object，一键复制用于前端联调。</p>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,205 @@
+"""Generate realistic example JSON mock responses from OpenAPI 3.x / JSON Schema."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from app.diff_engine import HTTP_METHODS, _merge_all_of, resolve_ref
+
+
+def _sample_string(prop_name: str, schema: dict[str, Any]) -> str:
+    fmt = str(schema.get("format") or "").lower()
+    name = prop_name.lower()
+
+    if fmt == "uuid":
+        return "550e8400-e29b-41d4-a716-446655440000"
+    if fmt == "email":
+        return "dev@contractdiff.dev"
+    if fmt == "date-time":
+        return "2027-02-11T09:30:00Z"
+    if fmt == "date":
+        return "2027-02-11"
+    if fmt in ("uri", "url"):
+        return "https://api.example.com/v2/resources/res_01"
+    if fmt == "ipv4":
+        return "203.0.113.42"
+
+    if "email" in name:
+        return "alex.rivera@example.com"
+    if name in ("id", "order_id", "user_id", "event_id", "delivery_id") or name.endswith("_id"):
+        prefix = name.replace("_id", "")[:3] or "res"
+        return f"{prefix}_9f82a1"
+    if "currency" in name:
+        return "USD"
+    if "status" in name or "state" in name:
+        return "active"
+    if "token" in name or "key" in name:
+        return "idem_k93m18x7"
+    if "timezone" in name:
+        return "America/Los_Angeles"
+    if "name" in name:
+        return "Elena Vance"
+    if "url" in name or "uri" in name:
+        return "https://hooks.example.com/events"
+    if "created" in name or "updated" in name or "timestamp" in name or name.endswith("_at"):
+        return "2027-02-11T09:30:00Z"
+    if "description" in name or "message" in name:
+        return "Sample payload generated from v2 OpenAPI schema"
+
+    min_len = int(schema.get("minLength") or 0)
+    base = "sample_value"
+    if min_len > len(base):
+        base = (base + "_" * min_len)[:min_len]
+    return base
+
+
+def _sample_number(prop_name: str, schema: dict[str, Any], is_int: bool) -> int | float:
+    name = prop_name.lower()
+    minimum = schema.get("minimum")
+    maximum = schema.get("maximum")
+
+    if "amount" in name or "price" in name or "total" in name:
+        val: float = 12900 if is_int else 129.95
+    elif "count" in name or "limit" in name or "attempt" in name or "retry" in name:
+        val = 3
+    elif "port" in name:
+        val = 8000
+    elif "id" in name:
+        val = 1042
+    else:
+        val = 42 if is_int else 42.5
+
+    if isinstance(minimum, (int, float)) and val < minimum:
+        val = minimum + (1 if schema.get("exclusiveMinimum") else 0)
+    if isinstance(maximum, (int, float)) and val > maximum:
+        val = maximum - (1 if schema.get("exclusiveMaximum") else 0)
+
+    return int(round(val)) if is_int else round(float(val), 2)
+
+
+def generate_schema_sample(
+    raw_schema: Any,
+    root_doc: dict[str, Any],
+    prop_name: str = "root",
+    depth: int = 0,
+    seen_refs: frozenset[str] | None = None,
+) -> Any:
+    """Recursively generate a deterministic JSON sample matching the given schema."""
+    if depth > 6 or not isinstance(raw_schema, dict):
+        return None
+
+    visited = seen_refs or frozenset()
+    ref = raw_schema.get("$ref")
+    if isinstance(ref, str):
+        if ref in visited:
+            return {}
+        visited = visited | {ref}
+
+    schema = _merge_all_of(raw_schema, root_doc, frozenset())
+
+    if "example" in schema:
+        return schema["example"]
+    if "default" in schema:
+        return schema["default"]
+    if isinstance(schema.get("enum"), list) and schema["enum"]:
+        return schema["enum"][0]
+
+    for poly_key in ("oneOf", "anyOf"):
+        variants = schema.get(poly_key)
+        if isinstance(variants, list) and variants:
+            return generate_schema_sample(variants[0], root_doc, prop_name, depth + 1, visited)
+
+    raw_type = schema.get("type")
+    if isinstance(raw_type, list):
+        non_null = [t for t in raw_type if t != "null"]
+        primary_type = non_null[0] if non_null else "string"
+    elif isinstance(raw_type, str):
+        primary_type = raw_type
+    elif "properties" in schema:
+        primary_type = "object"
+    elif "items" in schema:
+        primary_type = "array"
+    else:
+        primary_type = "string"
+
+    if primary_type == "object":
+        props = schema.get("properties")
+        if not isinstance(props, dict) or not props:
+            return {"key": "value"}
+        result: dict[str, Any] = {}
+        for k, sub in props.items():
+            result[k] = generate_schema_sample(sub, root_doc, k, depth + 1, visited)
+        return result
+
+    if primary_type == "array":
+        items = schema.get("items") or {"type": "string"}
+        count = max(1, min(2, int(schema.get("minItems") or 1)))
+        return [
+            generate_schema_sample(items, root_doc, prop_name, depth + 1, visited)
+            for _ in range(count)
+        ]
+
+    if primary_type == "integer":
+        return _sample_number(prop_name, schema, is_int=True)
+    if primary_type == "number":
+        return _sample_number(prop_name, schema, is_int=False)
+    if primary_type == "boolean":
+        return True
+    if primary_type == "null":
+        return None
+    return _sample_string(prop_name, schema)
+
+
+def _pick_success_response(responses: dict[str, Any], root_doc: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
+    """Pick preferred 2xx response status code and resolved response object."""
+    if not isinstance(responses, dict) or not responses:
+        return None
+    preferred = ["200", "201", "202", "204", "default"]
+    ordered_codes = [c for c in preferred if c in responses] + [
+        str(c) for c in sorted(responses) if str(c) not in preferred and str(c).startswith("2")
+    ]
+    for code in ordered_codes:
+        resp_obj = resolve_ref(responses[code], root_doc)
+        if isinstance(resp_obj, dict):
+            return str(code), resp_obj
+    return None
+
+
+def generate_mock_responses(new_doc: dict[str, Any]) -> dict[str, Any]:
+    """Generate mock JSON responses for all endpoints in the new OpenAPI spec."""
+    paths = new_doc.get("paths") or {}
+    is_standalone = bool(new_doc.get("_is_standalone_schema"))
+    endpoints: dict[str, dict[str, Any]] = {}
+    primary_key: str | None = None
+    primary_sample: Any = {}
+
+    for path in sorted(paths):
+        path_item = paths[path] or {}
+        for method in HTTP_METHODS:
+            if method not in path_item:
+                continue
+            op = path_item[method] or {}
+            picked = _pick_success_response(op.get("responses") or {}, new_doc)
+            if not picked:
+                continue
+            status_code, resp_obj = picked
+            content = resp_obj.get("content") or {}
+            media = content.get("application/json") or next(iter(content.values()), None)
+            if isinstance(media, dict) and "schema" in media:
+                body = generate_schema_sample(media["schema"], new_doc, prop_name="root")
+            elif isinstance(media, dict) and "example" in media:
+                body = media["example"]
+            else:
+                body = {"status": "ok"} if status_code != "204" else None
+
+            label = "SCHEMA" if is_standalone else f"{method.upper()} {path}"
+            endpoints[label] = {"status": status_code, "body": body}
+            if primary_key is None:
+                primary_key = label
+                primary_sample = body
+
+    return {
+        "primary_endpoint": primary_key or "N/A",
+        "sample": primary_sample,
+        "endpoints": endpoints,
+    }

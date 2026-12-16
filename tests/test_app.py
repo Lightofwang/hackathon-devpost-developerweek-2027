@@ -1,0 +1,360 @@
+"""Unit and integration tests for ContractDiff."""
+
+from __future__ import annotations
+
+import json
+import sys
+import unittest
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+PROJECT_DIR = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(PROJECT_DIR))
+
+from app.diff_engine import SpecParseError, compute_diff  # noqa: E402
+from app.mock_gen import generate_mock_responses  # noqa: E402
+from main import app  # noqa: E402
+
+
+def _make_openapi(paths: dict, schemas: dict | None = None) -> str:
+    doc = {
+        "openapi": "3.0.3",
+        "info": {"title": "Test API", "version": "1.0.0"},
+        "paths": paths,
+    }
+    if schemas:
+        doc["components"] = {"schemas": schemas}
+    return json.dumps(doc)
+
+
+class TestDiffEngineRules(unittest.TestCase):
+    def test_deleted_path_is_breaking(self):
+        old_spec = _make_openapi(
+            {
+                "/items": {"get": {"responses": {"200": {"description": "ok"}}}},
+                "/legacy": {"get": {"responses": {"200": {"description": "ok"}}}},
+            }
+        )
+        new_spec = _make_openapi(
+            {"/items": {"get": {"responses": {"200": {"description": "ok"}}}}}
+        )
+        result, _ = compute_diff(old_spec, new_spec, fmt="json")
+        self.assertGreaterEqual(result["summary"]["breaking"], 1)
+        kinds = [(c["level"], c["kind"], c["path"]) for c in result["changes"]]
+        self.assertIn(("breaking", "path_removed", "/legacy"), kinds)
+        self.assertGreaterEqual(result["risk_score"], 25)
+        self.assertEqual(result["recommended_semver"], "major")
+
+    def test_new_optional_field_is_safe(self):
+        old_spec = _make_openapi(
+            {
+                "/users": {
+                    "post": {
+                        "requestBody": {
+                            "required": True,
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "required": ["email"],
+                                        "properties": {"email": {"type": "string"}},
+                                    }
+                                }
+                            },
+                        },
+                        "responses": {"200": {"description": "ok"}},
+                    }
+                }
+            }
+        )
+        new_spec = _make_openapi(
+            {
+                "/users": {
+                    "post": {
+                        "requestBody": {
+                            "required": True,
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "required": ["email"],
+                                        "properties": {
+                                            "email": {"type": "string"},
+                                            "nickname": {"type": "string"},
+                                        },
+                                    }
+                                }
+                            },
+                        },
+                        "responses": {"200": {"description": "ok"}},
+                    }
+                }
+            }
+        )
+        result, _ = compute_diff(old_spec, new_spec, fmt="json")
+        self.assertEqual(result["summary"]["breaking"], 0)
+        self.assertEqual(result["summary"]["safe"], 1)
+        self.assertEqual(result["changes"][0]["level"], "safe")
+        self.assertEqual(result["changes"][0]["kind"], "optional_field_added")
+        self.assertEqual(result["risk_score"], 0)
+
+    def test_type_change_and_narrowing_are_breaking(self):
+        old_spec = _make_openapi(
+            {
+                "/orders": {
+                    "post": {
+                        "requestBody": {
+                            "required": True,
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": {
+                                            "amount": {"type": "number"},
+                                            "code": {"type": "string"},
+                                        },
+                                    }
+                                }
+                            },
+                        },
+                        "responses": {"200": {"description": "ok"}},
+                    }
+                }
+            }
+        )
+        new_spec = _make_openapi(
+            {
+                "/orders": {
+                    "post": {
+                        "requestBody": {
+                            "required": True,
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": {
+                                            "amount": {"type": "integer"},
+                                            "code": {"type": "integer"},
+                                        },
+                                    }
+                                }
+                            },
+                        },
+                        "responses": {"200": {"description": "ok"}},
+                    }
+                }
+            }
+        )
+        result, _ = compute_diff(old_spec, new_spec, fmt="json")
+        self.assertEqual(result["summary"]["breaking"], 2)
+        kinds = {c["kind"] for c in result["changes"]}
+        self.assertEqual(kinds, {"type_narrowed", "type_changed"})
+        for ch in result["changes"]:
+            self.assertEqual(ch["migration"]["semver_bump"], "major")
+            self.assertTrue(ch["migration"]["client_action"])
+
+    def test_enum_value_removed_and_status_change_are_warning(self):
+        old_spec = _make_openapi(
+            {
+                "/tasks": {
+                    "post": {
+                        "requestBody": {
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": {
+                                            "priority": {
+                                                "type": "string",
+                                                "enum": ["low", "medium", "high"],
+                                            }
+                                        },
+                                    }
+                                }
+                            }
+                        },
+                        "responses": {"200": {"description": "ok"}},
+                    }
+                }
+            }
+        )
+        new_spec = _make_openapi(
+            {
+                "/tasks": {
+                    "post": {
+                        "requestBody": {
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": {
+                                            "priority": {
+                                                "type": "string",
+                                                "enum": ["medium", "high"],
+                                            }
+                                        },
+                                    }
+                                }
+                            }
+                        },
+                        "responses": {"201": {"description": "created"}},
+                    }
+                }
+            }
+        )
+        result, _ = compute_diff(old_spec, new_spec, fmt="json")
+        self.assertEqual(result["summary"]["breaking"], 0)
+        self.assertEqual(result["summary"]["warning"], 2)
+        kinds = {(c["level"], c["kind"]) for c in result["changes"]}
+        self.assertIn(("warning", "enum_value_removed"), kinds)
+        self.assertIn(("warning", "status_code_changed"), kinds)
+
+    def test_standalone_json_schema_diff(self):
+        old_schema = json.dumps(
+            {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "object",
+                "required": ["id"],
+                "properties": {"id": {"type": "string"}},
+            }
+        )
+        new_schema = json.dumps(
+            {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "object",
+                "required": ["id", "tenant_id"],
+                "properties": {
+                    "id": {"type": "string"},
+                    "tenant_id": {"type": "string"},
+                },
+            }
+        )
+        result, new_doc = compute_diff(old_schema, new_schema, fmt="json")
+        self.assertEqual(result["summary"]["breaking"], 1)
+        self.assertEqual(result["changes"][0]["kind"], "required_field_added")
+        mock = generate_mock_responses(new_doc)
+        self.assertIn("tenant_id", mock["sample"])
+
+
+class TestMockGenerator(unittest.TestCase):
+    def test_mock_generation_resolves_refs_enums_and_formats(self):
+        spec = _make_openapi(
+            {
+                "/invoices": {
+                    "get": {
+                        "responses": {
+                            "200": {
+                                "description": "Invoice",
+                                "content": {
+                                    "application/json": {
+                                        "schema": {"$ref": "#/components/schemas/Invoice"}
+                                    }
+                                },
+                            }
+                        }
+                    }
+                }
+            },
+            schemas={
+                "Invoice": {
+                    "type": "object",
+                    "properties": {
+                        "invoice_id": {"type": "string", "format": "uuid"},
+                        "status": {"type": "string", "enum": ["issued", "paid"]},
+                        "amount": {"type": "integer", "minimum": 100},
+                        "lines": {
+                            "type": "array",
+                            "items": {"$ref": "#/components/schemas/LineItem"},
+                        },
+                    },
+                },
+                "LineItem": {
+                    "type": "object",
+                    "properties": {
+                        "sku": {"type": "string"},
+                        "qty": {"type": "integer"},
+                    },
+                },
+            },
+        )
+        mock = generate_mock_responses(json.loads(spec))
+        self.assertEqual(mock["primary_endpoint"], "GET /invoices")
+        sample = mock["sample"]
+        self.assertEqual(sample["status"], "issued")
+        self.assertIsInstance(sample["amount"], int)
+        self.assertGreaterEqual(sample["amount"], 100)
+        self.assertEqual(len(sample["invoice_id"]), 36)
+        self.assertIsInstance(sample["lines"], list)
+        self.assertIn("sku", sample["lines"][0])
+
+
+class TestInvalidInputAndAPI(unittest.TestCase):
+    def setUp(self):
+        self.client = TestClient(app)
+
+    def test_health_and_frontend_and_examples(self):
+        resp = self.client.get("/api/health")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json()["status"], "ok")
+
+        page = self.client.get("/")
+        self.assertEqual(page.status_code, 200)
+        self.assertIn("ContractDiff", page.text)
+
+        exs = self.client.get("/api/examples")
+        self.assertEqual(exs.status_code, 200)
+        examples = exs.json()["examples"]
+        self.assertEqual(len(examples), 3)
+
+        for ex in examples:
+            diff_resp = self.client.post(
+                "/api/diff",
+                json={"old": ex["old"], "new": ex["new"], "format": "auto"},
+            )
+            self.assertEqual(diff_resp.status_code, 200)
+            body = diff_resp.json()
+            self.assertIn("risk_score", body)
+            self.assertIn("summary", body)
+            self.assertIn("changes", body)
+            self.assertIn("mock", body)
+
+    def test_invalid_json_returns_line_and_side(self):
+        bad_json = '{\n  "openapi": "3.0.3",\n  "paths": {\n}'
+        good_json = _make_openapi({"/ping": {"get": {"responses": {"200": {"description": "ok"}}}}})
+        resp = self.client.post(
+            "/api/diff",
+            json={"old": bad_json, "new": good_json, "format": "json"},
+        )
+        self.assertEqual(resp.status_code, 400)
+        err = resp.json()
+        self.assertEqual(err["side"], "old")
+        self.assertIsNotNone(err["line"])
+        self.assertIn("JSON", err["error"])
+
+    def test_invalid_yaml_returns_line_and_side(self):
+        good_yaml = "openapi: 3.0.3\npaths:\n  /ping:\n    get:\n      responses:\n        '200':\n          description: ok\n"
+        bad_yaml = "openapi: 3.0.3\npaths:\n  /ping:\n    get: [unclosed\n"
+        resp = self.client.post(
+            "/api/diff",
+            json={"old": good_yaml, "new": bad_yaml, "format": "yaml"},
+        )
+        self.assertEqual(resp.status_code, 400)
+        err = resp.json()
+        self.assertEqual(err["side"], "new")
+        self.assertIsNotNone(err["line"])
+        self.assertIn("YAML", err["error"])
+
+    def test_empty_and_non_openapi_input_raise_friendly_error(self):
+        with self.assertRaises(SpecParseError) as ctx:
+            compute_diff("   ", "openapi: 3.0.3\npaths: {}", fmt="yaml")
+        self.assertEqual(ctx.exception.side, "old")
+
+        with self.assertRaises(SpecParseError) as ctx2:
+            compute_diff("hello: world\nfoo: bar", "openapi: 3.0.3\npaths: {}", fmt="yaml")
+        self.assertEqual(ctx2.exception.side, "old")
+        self.assertEqual(ctx2.exception.field, "openapi/paths")
+
+
+if __name__ == "__main__":
+    unittest.main()

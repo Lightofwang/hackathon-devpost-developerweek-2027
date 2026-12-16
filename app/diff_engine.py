@@ -1,0 +1,1327 @@
+"""OpenAPI 3.x & JSON Schema parser and semantic diff engine."""
+
+from __future__ import annotations
+
+import json
+import re
+from typing import Any
+
+import yaml
+
+HTTP_METHODS = ("get", "post", "put", "patch", "delete", "head", "options", "trace")
+
+BREAKING_WEIGHTS = {
+    "path_removed": 25,
+    "method_removed": 22,
+    "status_code_removed": 20,
+    "request_body_removed": 18,
+    "media_type_removed": 18,
+    "param_removed": 16,
+    "required_param_added": 16,
+    "param_became_required": 16,
+    "required_request_body_added": 18,
+    "request_body_became_required": 16,
+    "required_field_added": 16,
+    "required_field_removed": 18,
+    "field_removed": 15,
+    "field_became_required": 15,
+    "field_became_optional": 14,
+    "type_changed": 18,
+    "type_narrowed": 15,
+    "format_narrowed": 12,
+    "constraint_narrowed": 10,
+    "nullability_changed": 12,
+    "variant_removed": 14,
+}
+
+
+class SpecParseError(Exception):
+    """Structured parse/validation error with editor side and line/field location."""
+
+    def __init__(
+        self,
+        side: str,
+        message: str,
+        line: int | None = None,
+        column: int | None = None,
+        field: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.side = side
+        self.message = message
+        self.line = line
+        self.column = column
+        self.field = field
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "error": self.message,
+            "side": self.side,
+            "line": self.line,
+            "column": self.column,
+            "field": self.field,
+        }
+
+
+def _find_field_line(raw_text: str, field_name: str) -> int | None:
+    """Best-effort line lookup for a top-level or nested key in YAML/JSON text."""
+    pattern = re.compile(rf'^\s*["\']?{re.escape(field_name)}["\']?\s*:')
+    for idx, line in enumerate(raw_text.splitlines(), start=1):
+        if pattern.search(line):
+            return idx
+    return None
+
+
+def parse_spec_text(
+    raw_text: str, fmt: str = "auto", side: str = "old"
+) -> tuple[dict[str, Any], str]:
+    """Parse YAML or JSON text into a normalized OpenAPI-like dict."""
+    if not isinstance(raw_text, str) or not raw_text.strip():
+        raise SpecParseError(
+            side=side,
+            message=f"{side.upper()} 契约文本不能为空，请粘贴 OpenAPI YAML/JSON 或 JSON Schema。",
+            line=1,
+            column=1,
+            field="root",
+        )
+
+    fmt_norm = (fmt or "auto").lower().strip()
+    if fmt_norm not in ("auto", "yaml", "json"):
+        raise SpecParseError(
+            side=side,
+            message=f"不支持的格式 '{fmt}'，请使用 auto、yaml 或 json。",
+            field="format",
+        )
+
+    stripped = raw_text.lstrip()
+    detected_fmt = fmt_norm
+    parsed: Any = None
+
+    if fmt_norm == "json":
+        try:
+            parsed = json.loads(raw_text)
+        except json.JSONDecodeError as exc:
+            raise SpecParseError(
+                side=side,
+                message=f"{side.upper()} JSON 解析失败 (第 {exc.lineno} 行, 第 {exc.colno} 列): {exc.msg}",
+                line=exc.lineno,
+                column=exc.colno,
+                field="syntax",
+            ) from exc
+    elif fmt_norm == "yaml":
+        try:
+            parsed = yaml.safe_load(raw_text)
+        except yaml.YAMLError as exc:
+            mark = getattr(exc, "problem_mark", None)
+            line = (mark.line + 1) if mark else 1
+            col = (mark.column + 1) if mark else 1
+            problem = getattr(exc, "problem", str(exc))
+            raise SpecParseError(
+                side=side,
+                message=f"{side.upper()} YAML 解析失败 (第 {line} 行, 第 {col} 列): {problem}",
+                line=line,
+                column=col,
+                field="syntax",
+            ) from exc
+    else:
+        # Auto-detect JSON vs YAML while preserving accurate line numbers
+        if stripped.startswith(("{", "[")):
+            try:
+                parsed = json.loads(raw_text)
+                detected_fmt = "json"
+            except json.JSONDecodeError as json_exc:
+                try:
+                    parsed = yaml.safe_load(raw_text)
+                    detected_fmt = "yaml"
+                except yaml.YAMLError as yaml_exc:
+                    raise SpecParseError(
+                        side=side,
+                        message=(
+                            f"{side.upper()} JSON 解析失败 (第 {json_exc.lineno} 行, "
+                            f"第 {json_exc.colno} 列): {json_exc.msg}"
+                        ),
+                        line=json_exc.lineno,
+                        column=json_exc.colno,
+                        field="syntax",
+                    ) from yaml_exc
+        else:
+            try:
+                parsed = yaml.safe_load(raw_text)
+                detected_fmt = "yaml"
+            except yaml.YAMLError as exc:
+                mark = getattr(exc, "problem_mark", None)
+                line = (mark.line + 1) if mark else 1
+                col = (mark.column + 1) if mark else 1
+                problem = getattr(exc, "problem", str(exc))
+                raise SpecParseError(
+                    side=side,
+                    message=f"{side.upper()} YAML 解析失败 (第 {line} 行, 第 {col} 列): {problem}",
+                    line=line,
+                    column=col,
+                    field="syntax",
+                ) from exc
+
+    if not isinstance(parsed, dict):
+        raise SpecParseError(
+            side=side,
+            message=f"{side.upper()} 文档根节点必须是对象 (mapping)，当前解析为 {type(parsed).__name__}。",
+            line=1,
+            column=1,
+            field="root",
+        )
+
+    return _validate_and_normalize_doc(parsed, raw_text, side), detected_fmt
+
+
+def _validate_and_normalize_doc(
+    doc: dict[str, Any], raw_text: str, side: str
+) -> dict[str, Any]:
+    """Validate OpenAPI 3.x or standalone JSON Schema and normalize schema-only docs."""
+    has_openapi_keys = any(k in doc for k in ("openapi", "paths", "components", "swagger"))
+    has_schema_keys = any(
+        k in doc
+        for k in ("$schema", "type", "properties", "items", "allOf", "oneOf", "anyOf", "$defs", "definitions")
+    )
+
+    if not has_openapi_keys and not has_schema_keys:
+        raise SpecParseError(
+            side=side,
+            message=(
+                f"{side.upper()} 文档缺少 OpenAPI ('openapi'/'paths') 或 JSON Schema ('type'/'properties') 关键字段。"
+            ),
+            line=1,
+            column=1,
+            field="openapi/paths",
+        )
+
+    if "paths" in doc and not isinstance(doc["paths"], dict):
+        raise SpecParseError(
+            side=side,
+            message=f"{side.upper()} 字段 'paths' 必须是对象映射。",
+            line=_find_field_line(raw_text, "paths") or 1,
+            column=1,
+            field="paths",
+        )
+
+    if "openapi" in doc:
+        version = str(doc.get("openapi", ""))
+        if not version.startswith("3."):
+            raise SpecParseError(
+                side=side,
+                message=f"{side.upper()} 仅支持 OpenAPI 3.x 规范，当前版本为 '{version}'。",
+                line=_find_field_line(raw_text, "openapi") or 1,
+                column=1,
+                field="openapi",
+            )
+
+    if not has_openapi_keys and has_schema_keys:
+        # Wrap standalone JSON Schema as a synthetic endpoint so diff & mock work uniformly
+        components: dict[str, Any] = {}
+        schemas: dict[str, Any] = {}
+        if isinstance(doc.get("$defs"), dict):
+            schemas.update(doc["$defs"])
+        if isinstance(doc.get("definitions"), dict):
+            schemas.update(doc["definitions"])
+        if schemas:
+            components["schemas"] = schemas
+        return {
+            "openapi": "3.1.0",
+            "info": {"title": doc.get("title", "JSON Schema Contract"), "version": "1.0.0"},
+            "components": components,
+            "$defs": doc.get("$defs", {}),
+            "definitions": doc.get("definitions", {}),
+            "_is_standalone_schema": True,
+            "paths": {
+                "/schema": {
+                    "post": {
+                        "summary": "Standalone JSON Schema",
+                        "requestBody": {
+                            "required": True,
+                            "content": {"application/json": {"schema": doc}},
+                        },
+                        "responses": {
+                            "200": {
+                                "description": "Schema payload",
+                                "content": {"application/json": {"schema": doc}},
+                            }
+                        },
+                    }
+                }
+            },
+        }
+
+    return doc
+
+
+def resolve_ref(
+    node: Any,
+    root_doc: dict[str, Any],
+    seen: frozenset[str] | None = None,
+) -> Any:
+    """Resolve local JSON Pointer $ref safely with cycle detection."""
+    if not isinstance(node, dict):
+        return node
+    ref = node.get("$ref")
+    if not isinstance(ref, str) or not ref.startswith("#/"):
+        return node
+
+    visited = seen or frozenset()
+    if ref in visited:
+        return {k: v for k, v in node.items() if k != "$ref"}
+
+    parts = ref[2:].split("/")
+    target: Any = root_doc
+    for raw_part in parts:
+        part = raw_part.replace("~1", "/").replace("~0", "~")
+        if isinstance(target, dict) and part in target:
+            target = target[part]
+        else:
+            return node
+
+    resolved = resolve_ref(target, root_doc, visited | {ref})
+    if isinstance(resolved, dict):
+        merged = dict(resolved)
+        for k, v in node.items():
+            if k != "$ref":
+                merged[k] = v
+        return merged
+    return resolved
+
+
+def _normalize_types(schema: dict[str, Any]) -> tuple[set[str], bool]:
+    """Return normalized primary type set and nullable flag."""
+    raw_type = schema.get("type")
+    nullable = bool(schema.get("nullable", False))
+    types: set[str] = set()
+
+    if isinstance(raw_type, str):
+        if raw_type == "null":
+            nullable = True
+        else:
+            types.add(raw_type)
+    elif isinstance(raw_type, list):
+        for item in raw_type:
+            if item == "null":
+                nullable = True
+            elif isinstance(item, str):
+                types.add(item)
+
+    if not types:
+        if "properties" in schema:
+            types.add("object")
+        elif "items" in schema:
+            types.add("array")
+
+    return types, nullable
+
+
+def _merge_all_of(
+    schema: dict[str, Any], root_doc: dict[str, Any], seen: frozenset[str]
+) -> dict[str, Any]:
+    """Flatten allOf sub-schemas when present."""
+    schema = resolve_ref(schema, root_doc, seen)
+    if not isinstance(schema, dict) or "allOf" not in schema:
+        return schema if isinstance(schema, dict) else {}
+
+    merged: dict[str, Any] = {k: v for k, v in schema.items() if k != "allOf"}
+    merged_props: dict[str, Any] = dict(merged.get("properties") or {})
+    merged_required: list[str] = list(merged.get("required") or [])
+
+    for sub in schema.get("allOf", []):
+        sub_res = _merge_all_of(sub, root_doc, seen)
+        if "type" in sub_res and "type" not in merged:
+            merged["type"] = sub_res["type"]
+        if isinstance(sub_res.get("properties"), dict):
+            merged_props.update(sub_res["properties"])
+        for req in sub_res.get("required", []) or []:
+            if req not in merged_required:
+                merged_required.append(req)
+        for key in ("format", "enum", "minimum", "maximum", "minLength", "maxLength", "nullable", "items"):
+            if key in sub_res and key not in merged:
+                merged[key] = sub_res[key]
+
+    if merged_props:
+        merged["properties"] = merged_props
+    if merged_required:
+        merged["required"] = merged_required
+    return merged
+
+
+def _build_migration(
+    level: str,
+    kind: str,
+    path: str,
+    method: str,
+    detail: str,
+    field_loc: str = "",
+) -> dict[str, Any]:
+    """Generate actionable migration guidance (client action, compat strategy, semver bump)."""
+    target = f"{method} {path}" if method != "SCHEMA" else path
+    loc_label = f" ({field_loc})" if field_loc else ""
+
+    if level == "breaking":
+        templates = {
+            "path_removed": (
+                f"下线或迁移 {target} 调用方",
+                "将客户端请求切换至新版替代端点，或移除已废弃路径的调用逻辑。",
+                "服务端可先保留旧路径 1-2 个迭代并返回 Deprecation / Sunset 响应头，或通过网关路由别名做过渡。",
+            ),
+            "method_removed": (
+                f"停止使用 {target}",
+                f"更新客户端不再发起 {method} 请求，改用新版支持的 HTTP 方法。",
+                "旧版本发布过渡期内在网关层记录调用方来源，通知全部消费者升级后再下线。",
+            ),
+            "status_code_removed": (
+                f"适配 {target} 响应状态码变更",
+                "更新客户端状态码判断分支与错误重试逻辑，匹配新版返回码。",
+                "在旧版本 API 路由中维持原状态码映射，避免直接破坏既有 SDK 断言。",
+            ),
+            "required_param_added": (
+                f"为 {target} 补全必填参数{loc_label}",
+                f"在所有调用 {target} 的客户端请求中显式传入新增的必填参数{loc_label}。",
+                "服务端可先设为可选并提供安全默认值，待全部客户端发版后再收紧为必填。",
+            ),
+            "param_became_required": (
+                f"确保传参{loc_label}不为空",
+                f"检查客户端构造 {target} 请求的代码，保证{loc_label}始终携带有效值。",
+                "短期内在服务端注入兼容默认值并输出告警日志，避免存量调用直接 400。",
+            ),
+            "param_removed": (
+                f"移除已删除参数{loc_label}",
+                f"清理客户端向 {target} 发送的废弃参数{loc_label}。",
+                "服务端在过渡期忽略未知参数（避免严格校验拒绝请求），并标注 deprecated。",
+            ),
+            "required_request_body_added": (
+                f"为 {target} 补充请求体",
+                f"更新调用方为 {target} 提供符合新版 Schema 的 JSON 请求体。",
+                "在服务端对空请求体提供向后兼容的默认结构或分版本路由 /v2。",
+            ),
+            "request_body_removed": (
+                f"停止发送 {target} 请求体",
+                "移除客户端序列化请求体逻辑并更新 SDK 签名。",
+                "服务端在兼容期内继续接受并忽略多余请求体。",
+            ),
+            "request_body_became_required": (
+                f"强制传递 {target} 请求体",
+                "确保所有调用均附带合法请求体，不可再发送空 body。",
+                "服务端在旧版本周期内对缺失 body 兜底默认对象。",
+            ),
+            "media_type_removed": (
+                f"切换 {target} Content-Type",
+                "更新客户端请求/响应协商头（Content-Type / Accept）至新版支持的媒体类型。",
+                "服务端在过渡期同时支持新旧媒体类型反序列化。",
+            ),
+            "required_field_added": (
+                f"请求体补充必填字段{loc_label}",
+                f"修改客户端 Payload 构造器，为{loc_label}填充合规值后再发送请求。",
+                "建议服务端先将该字段设为 optional 并提供默认值，或升级路径至 /v2。",
+            ),
+            "required_field_removed": (
+                f"移除对响应字段{loc_label}的强依赖",
+                f"更新客户端反序列化与业务逻辑，不再读取已删除的必填字段{loc_label}。",
+                "采用双写/冗余返回策略：保留旧字段一段时间（标记 deprecated），同时返回新字段。",
+            ),
+            "field_removed": (
+                f"清理已移除字段{loc_label}的引用",
+                f"从客户端模型与 UI 绑定中移除{loc_label}，或提供前端兜底回退逻辑。",
+                "服务端保留兼容字段至下个大版本窗口期，并通过契约测试监控消费者使用率。",
+            ),
+            "field_became_required": (
+                f"确保请求字段{loc_label}必传",
+                f"在客户端表单校验与 DTO 构造阶段强制要求{loc_label}非空。",
+                "服务端在兼容期为缺失该字段的请求填充默认兼容值并记录警告。",
+            ),
+            "field_became_optional": (
+                f"响应字段{loc_label}需做空值保护",
+                f"客户端读取{loc_label}时改为可空类型（Optional/Nullable），增加缺省分支处理。",
+                "若下游强依赖该字段，服务端尽量维持非空保证或给出明确默认值。",
+            ),
+            "type_changed": (
+                f"重构字段{loc_label}的数据类型解析",
+                f"更新客户端模型定义与序列化逻辑以匹配{loc_label}的新类型。",
+                "避免原地修改字段类型；推荐新增新类型字段（如 amount_cents）并保留旧字段过渡。",
+            ),
+            "type_narrowed": (
+                f"收窄字段{loc_label}输入范围或精度",
+                f"在客户端校验并转换{loc_label}格式/精度以符合收窄后的类型约束。",
+                "服务端兼容期尝试做宽松转换（如 float 转 int 四舍五入或双字段并行）。",
+            ),
+            "format_narrowed": (
+                f"按新格式约束生成{loc_label}",
+                f"确保客户端传出的{loc_label}严格满足新版 format（如 uuid/date-time）。",
+                "服务端兼容期内同时接受旧格式输入并做规范化解析。",
+            ),
+            "constraint_narrowed": (
+                f"检查{loc_label}边界值校验",
+                f"同步更新客户端长度/数值边界校验，防止提交超限数据被服务端拒绝。",
+                "在边界校验收紧前先通过观测日志确认存量流量未超出新阈值。",
+            ),
+            "nullability_changed": (
+                f"调整{loc_label}可空性处理",
+                f"更新客户端空值检查与序列化注解以匹配新版 nullability 语义。",
+                "对外部消费者保留宽松反序列化能力，逐步收敛内部契约。",
+            ),
+            "variant_removed": (
+                f"更新{loc_label}多态联合分支",
+                f"移除或迁移客户端对已删除 schema 变体的构造/解析代码。",
+                "服务端在兼容期内继续支持已下线变体的反序列化映射。",
+            ),
+        }
+        title, client_action, compat_strategy = templates.get(
+            kind,
+            (
+                f"处理 {target} 破坏性变更{loc_label}",
+                f"根据变更详情更新客户端调用与模型定义：{detail}",
+                "通过 API 版本号隔离（Major Bump）或过渡期双兼容层平滑迁移。",
+            ),
+        )
+        return {
+            "title": title,
+            "client_action": client_action,
+            "compat_strategy": compat_strategy,
+            "semver_bump": "major",
+        }
+
+    if level == "warning":
+        if kind == "enum_value_removed":
+            return {
+                "title": f"检查枚举值依赖{loc_label}",
+                "client_action": f"核对客户端下拉选项、状态机与 switch 分支，移除或映射已下线的枚举值{loc_label}。",
+                "compat_strategy": "服务端可在反序列化层将旧枚举值临时映射至新值并记录告警，待调用方清零后彻底移除。",
+                "semver_bump": "minor",
+            }
+        if kind == "status_code_changed":
+            return {
+                "title": f"确认 {target} 状态码处理逻辑",
+                "client_action": "检查客户端响应拦截器、重试策略与 HTTP 状态码判断分支是否覆盖新版状态码。",
+                "compat_strategy": "在 API 文档与 Release Notes 中高亮状态码调整，并在 SDK 中兼容新旧成功/错误码。",
+                "semver_bump": "minor",
+            }
+        return {
+            "title": f"复核潜在行为变更{loc_label}",
+            "client_action": f"评估该变更对现有消费者边界条件的影响：{detail}",
+            "compat_strategy": "建议在预发环境运行契约回归测试，确认无隐式假设冲突。",
+            "semver_bump": "minor",
+        }
+
+    return {
+        "title": f"无破坏性新增：{target}{loc_label}",
+        "client_action": "存量客户端无需强制修改；如需使用新能力可按需接入。",
+        "compat_strategy": "完全向后兼容，可随常规次版本发布。",
+        "semver_bump": "minor",
+    }
+
+
+def _add_change(
+    changes: list[dict[str, Any]],
+    level: str,
+    path: str,
+    method: str,
+    kind: str,
+    detail: str,
+    field_loc: str = "",
+) -> None:
+    changes.append(
+        {
+            "level": level,
+            "path": path,
+            "method": method,
+            "kind": kind,
+            "detail": detail,
+            "migration": _build_migration(level, kind, path, method, detail, field_loc),
+        }
+    )
+
+
+def _compare_schemas(
+    old_raw: Any,
+    new_raw: Any,
+    old_root: dict[str, Any],
+    new_root: dict[str, Any],
+    path: str,
+    method: str,
+    location: str,
+    direction: str,
+    changes: list[dict[str, Any]],
+    depth: int = 0,
+    seen_pairs: frozenset[tuple[str, str]] | None = None,
+) -> None:
+    """Recursively compare two schemas in request or response direction."""
+    if depth > 12:
+        return
+
+    old_ref = old_raw.get("$ref", "") if isinstance(old_raw, dict) else ""
+    new_ref = new_raw.get("$ref", "") if isinstance(new_raw, dict) else ""
+    visited = seen_pairs or frozenset()
+    if old_ref and new_ref:
+        pair = (old_ref, new_ref)
+        if pair in visited:
+            return
+        visited = visited | {pair}
+
+    old_s = _merge_all_of(old_raw or {}, old_root, frozenset())
+    new_s = _merge_all_of(new_raw or {}, new_root, frozenset())
+
+    old_types, old_nullable = _normalize_types(old_s)
+    new_types, new_nullable = _normalize_types(new_s)
+
+    # 1. Type & narrowing checks
+    if old_types and new_types and old_types != new_types:
+        if old_types == {"number"} and new_types == {"integer"}:
+            _add_change(
+                changes,
+                "breaking",
+                path,
+                method,
+                "type_narrowed",
+                f"{location} 类型从 number 收窄为 integer（浮点数不再合法）。",
+                location,
+            )
+        elif old_types == {"integer"} and new_types == {"number"}:
+            if direction == "request":
+                _add_change(
+                    changes,
+                    "safe",
+                    path,
+                    method,
+                    "type_widened",
+                    f"{location} 请求类型从 integer 放宽为 number。",
+                    location,
+                )
+            else:
+                _add_change(
+                    changes,
+                    "warning",
+                    path,
+                    method,
+                    "type_widened",
+                    f"{location} 响应类型从 integer 变为 number，强整型解析器可能出现浮点精度差异。",
+                    location,
+                )
+        else:
+            old_label = "|".join(sorted(old_types))
+            new_label = "|".join(sorted(new_types))
+            _add_change(
+                changes,
+                "breaking",
+                path,
+                method,
+                "type_changed",
+                f"{location} 类型由 {old_label} 变更为 {new_label}。",
+                location,
+            )
+            return
+
+    # 2. Nullability checks
+    if old_nullable != new_nullable:
+        if direction == "request" and old_nullable and not new_nullable:
+            _add_change(
+                changes,
+                "breaking",
+                path,
+                method,
+                "nullability_changed",
+                f"{location} 在请求中不再允许 null。",
+                location,
+            )
+        elif direction == "response" and not old_nullable and new_nullable:
+            _add_change(
+                changes,
+                "breaking",
+                path,
+                method,
+                "nullability_changed",
+                f"{location} 在响应中新增允许返回 null。",
+                location,
+            )
+
+    # 3. Format checks
+    old_fmt = old_s.get("format")
+    new_fmt = new_s.get("format")
+    if old_fmt != new_fmt:
+        if direction == "request" and not old_fmt and new_fmt:
+            _add_change(
+                changes,
+                "breaking",
+                path,
+                method,
+                "format_narrowed",
+                f"{location} 请求字段新增格式约束 format={new_fmt}。",
+                location,
+            )
+        elif old_fmt and new_fmt:
+            _add_change(
+                changes,
+                "breaking",
+                path,
+                method,
+                "format_narrowed",
+                f"{location} 格式由 {old_fmt} 变更为 {new_fmt}。",
+                location,
+            )
+
+    # 4. Enum value checks
+    old_enum = old_s.get("enum")
+    new_enum = new_s.get("enum")
+    if isinstance(old_enum, list) and isinstance(new_enum, list):
+        removed_vals = [v for v in old_enum if v not in new_enum]
+        added_vals = [v for v in new_enum if v not in old_enum]
+        if removed_vals:
+            _add_change(
+                changes,
+                "warning",
+                path,
+                method,
+                "enum_value_removed",
+                f"{location} 枚举移除取值：{', '.join(map(str, removed_vals))}。",
+                location,
+            )
+        if added_vals:
+            if direction == "response":
+                _add_change(
+                    changes,
+                    "warning",
+                    path,
+                    method,
+                    "enum_value_added",
+                    f"{location} 响应枚举新增取值：{', '.join(map(str, added_vals))}。",
+                    location,
+                )
+            else:
+                _add_change(
+                    changes,
+                    "safe",
+                    path,
+                    method,
+                    "enum_value_added",
+                    f"{location} 请求枚举新增可用取值：{', '.join(map(str, added_vals))}。",
+                    location,
+                )
+    elif old_enum is None and isinstance(new_enum, list):
+        _add_change(
+            changes,
+            "breaking" if direction == "request" else "warning",
+            path,
+            method,
+            "constraint_narrowed",
+            f"{location} 新增枚举限制：{', '.join(map(str, new_enum))}。",
+            location,
+        )
+
+    # 5. Numeric / string / array constraint checks in request direction
+    if direction == "request":
+        for key, op, label in (
+            ("minLength", "gt", "最小长度收紧"),
+            ("maxLength", "lt", "最大长度收紧"),
+            ("minimum", "gt", "最小值收紧"),
+            ("maximum", "lt", "最大值收紧"),
+            ("minItems", "gt", "最小元素数收紧"),
+            ("maxItems", "lt", "最大元素数收紧"),
+        ):
+            if key in old_s and key in new_s and isinstance(old_s[key], (int, float)) and isinstance(new_s[key], (int, float)):
+                tightened = (new_s[key] > old_s[key]) if op == "gt" else (new_s[key] < old_s[key])
+                if tightened:
+                    _add_change(
+                        changes,
+                        "breaking",
+                        path,
+                        method,
+                        "constraint_narrowed",
+                        f"{location} {label} ({key}: {old_s[key]} -> {new_s[key]})。",
+                        location,
+                    )
+
+    # 6. Object properties comparison
+    old_props = old_s.get("properties") if isinstance(old_s.get("properties"), dict) else {}
+    new_props = new_s.get("properties") if isinstance(new_s.get("properties"), dict) else {}
+    old_req = set(old_s.get("required") or [])
+    new_req = set(new_s.get("required") or [])
+
+    if old_props or new_props:
+        for prop_name in sorted(set(old_props) | set(new_props)):
+            prop_loc = f"{location}.{prop_name}"
+            if prop_name not in old_props:
+                is_req = prop_name in new_req
+                if direction == "request" and is_req:
+                    _add_change(
+                        changes,
+                        "breaking",
+                        path,
+                        method,
+                        "required_field_added",
+                        f"请求体新增必填字段 {prop_loc}。",
+                        prop_loc,
+                    )
+                else:
+                    _add_change(
+                        changes,
+                        "safe",
+                        path,
+                        method,
+                        "optional_field_added",
+                        f"{'请求' if direction == 'request' else '响应'}新增{'必填' if is_req else '可选'}字段 {prop_loc}。",
+                        prop_loc,
+                    )
+            elif prop_name not in new_props:
+                was_req = prop_name in old_req
+                if direction == "response":
+                    kind = "required_field_removed" if was_req else "field_removed"
+                    _add_change(
+                        changes,
+                        "breaking",
+                        path,
+                        method,
+                        kind,
+                        f"响应删除{'必填' if was_req else ''}字段 {prop_loc}。",
+                        prop_loc,
+                    )
+                else:
+                    if was_req:
+                        _add_change(
+                            changes,
+                            "breaking",
+                            path,
+                            method,
+                            "required_field_removed",
+                            f"请求体删除原必填字段 {prop_loc}。",
+                            prop_loc,
+                        )
+                    else:
+                        _add_change(
+                            changes,
+                            "warning",
+                            path,
+                            method,
+                            "field_removed",
+                            f"请求体移除可选字段 {prop_loc}。",
+                            prop_loc,
+                        )
+            else:
+                was_req = prop_name in old_req
+                is_req = prop_name in new_req
+                if not was_req and is_req:
+                    if direction == "request":
+                        _add_change(
+                            changes,
+                            "breaking",
+                            path,
+                            method,
+                            "field_became_required",
+                            f"请求字段 {prop_loc} 由可选变为必填。",
+                            prop_loc,
+                        )
+                    else:
+                        _add_change(
+                            changes,
+                            "safe",
+                            path,
+                            method,
+                            "field_became_required",
+                            f"响应字段 {prop_loc} 由可选变为必返。",
+                            prop_loc,
+                        )
+                elif was_req and not is_req:
+                    if direction == "response":
+                        _add_change(
+                            changes,
+                            "breaking",
+                            path,
+                            method,
+                            "field_became_optional",
+                            f"响应字段 {prop_loc} 由必填降级为可选（可能缺失）。",
+                            prop_loc,
+                        )
+                    else:
+                        _add_change(
+                            changes,
+                            "safe",
+                            path,
+                            method,
+                            "field_became_optional",
+                            f"请求字段 {prop_loc} 由必填放宽为可选。",
+                            prop_loc,
+                        )
+
+                _compare_schemas(
+                    old_props[prop_name],
+                    new_props[prop_name],
+                    old_root,
+                    new_root,
+                    path,
+                    method,
+                    prop_loc,
+                    direction,
+                    changes,
+                    depth + 1,
+                    visited,
+                )
+
+    # 7. Array items comparison
+    if "items" in old_s and "items" in new_s:
+        _compare_schemas(
+            old_s["items"],
+            new_s["items"],
+            old_root,
+            new_root,
+            path,
+            method,
+            f"{location}[]",
+            direction,
+            changes,
+            depth + 1,
+            visited,
+        )
+
+
+def _extract_parameters(
+    path_item: dict[str, Any], op_item: dict[str, Any], root_doc: dict[str, Any]
+) -> dict[tuple[str, str], dict[str, Any]]:
+    """Merge path-level and operation-level parameters keyed by (in, name)."""
+    params: dict[tuple[str, str], dict[str, Any]] = {}
+    for raw_list in (path_item.get("parameters") or [], op_item.get("parameters") or []):
+        for raw_param in raw_list:
+            param = resolve_ref(raw_param, root_doc)
+            if isinstance(param, dict) and param.get("name") and param.get("in"):
+                params[(str(param["in"]), str(param["name"]))] = param
+    return params
+
+
+def _compare_operations(
+    path: str,
+    method: str,
+    old_path_item: dict[str, Any],
+    new_path_item: dict[str, Any],
+    old_op: dict[str, Any],
+    new_op: dict[str, Any],
+    old_root: dict[str, Any],
+    new_root: dict[str, Any],
+    changes: list[dict[str, Any]],
+) -> None:
+    """Compare parameters, requestBody, and responses for a single HTTP operation."""
+    # 1. Parameters
+    old_params = _extract_parameters(old_path_item, old_op, old_root)
+    new_params = _extract_parameters(new_path_item, new_op, new_root)
+
+    for key in sorted(set(old_params) | set(new_params)):
+        p_in, p_name = key
+        loc = f"param.{p_in}.{p_name}"
+        if key not in old_params:
+            is_req = bool(new_params[key].get("required", p_in == "path"))
+            if is_req:
+                _add_change(
+                    changes,
+                    "breaking",
+                    path,
+                    method,
+                    "required_param_added",
+                    f"新增必填 {p_in} 参数 {p_name}。",
+                    loc,
+                )
+            else:
+                _add_change(
+                    changes,
+                    "safe",
+                    path,
+                    method,
+                    "optional_param_added",
+                    f"新增可选 {p_in} 参数 {p_name}。",
+                    loc,
+                )
+        elif key not in new_params:
+            _add_change(
+                changes,
+                "breaking",
+                path,
+                method,
+                "param_removed",
+                f"移除 {p_in} 参数 {p_name}。",
+                loc,
+            )
+        else:
+            op = old_params[key]
+            np = new_params[key]
+            old_req = bool(op.get("required", p_in == "path"))
+            new_req = bool(np.get("required", p_in == "path"))
+            if not old_req and new_req:
+                _add_change(
+                    changes,
+                    "breaking",
+                    path,
+                    method,
+                    "param_became_required",
+                    f"{p_in} 参数 {p_name} 由可选变为必填。",
+                    loc,
+                )
+            elif old_req and not new_req:
+                _add_change(
+                    changes,
+                    "safe",
+                    path,
+                    method,
+                    "param_became_optional",
+                    f"{p_in} 参数 {p_name} 由必填放宽为可选。",
+                    loc,
+                )
+            _compare_schemas(
+                op.get("schema", {}),
+                np.get("schema", {}),
+                old_root,
+                new_root,
+                path,
+                method,
+                loc,
+                "request",
+                changes,
+            )
+
+    # 2. Request Body
+    old_rb = resolve_ref(old_op.get("requestBody"), old_root) if old_op.get("requestBody") else None
+    new_rb = resolve_ref(new_op.get("requestBody"), new_root) if new_op.get("requestBody") else None
+
+    if not old_rb and new_rb:
+        if new_rb.get("required"):
+            _add_change(
+                changes,
+                "breaking",
+                path,
+                method,
+                "required_request_body_added",
+                "端点新增必填 requestBody。",
+                "requestBody",
+            )
+        else:
+            _add_change(
+                changes,
+                "safe",
+                path,
+                method,
+                "optional_request_body_added",
+                "端点新增可选 requestBody。",
+                "requestBody",
+            )
+    elif old_rb and not new_rb:
+        _add_change(
+            changes,
+            "breaking",
+            path,
+            method,
+            "request_body_removed",
+            "端点移除了 requestBody 定义。",
+            "requestBody",
+        )
+    elif isinstance(old_rb, dict) and isinstance(new_rb, dict):
+        if not old_rb.get("required") and new_rb.get("required"):
+            _add_change(
+                changes,
+                "breaking",
+                path,
+                method,
+                "request_body_became_required",
+                "requestBody 由可选变为必填。",
+                "requestBody",
+            )
+        elif old_rb.get("required") and not new_rb.get("required"):
+            _add_change(
+                changes,
+                "safe",
+                path,
+                method,
+                "request_body_became_optional",
+                "requestBody 由必填放宽为可选。",
+                "requestBody",
+            )
+
+        old_content = old_rb.get("content") or {}
+        new_content = new_rb.get("content") or {}
+        for mt in sorted(set(old_content) | set(new_content)):
+            if mt not in new_content:
+                _add_change(
+                    changes,
+                    "breaking",
+                    path,
+                    method,
+                    "media_type_removed",
+                    f"请求体不再支持媒体类型 {mt}。",
+                    f"requestBody.{mt}",
+                )
+            elif mt not in old_content:
+                _add_change(
+                    changes,
+                    "safe",
+                    path,
+                    method,
+                    "media_type_added",
+                    f"请求体新增支持媒体类型 {mt}。",
+                    f"requestBody.{mt}",
+                )
+            else:
+                _compare_schemas(
+                    (old_content[mt] or {}).get("schema", {}),
+                    (new_content[mt] or {}).get("schema", {}),
+                    old_root,
+                    new_root,
+                    path,
+                    method,
+                    "body",
+                    "request",
+                    changes,
+                )
+
+    # 3. Responses & status code changes
+    old_resps = old_op.get("responses") or {}
+    new_resps = new_op.get("responses") or {}
+    old_codes = {str(k) for k in old_resps}
+    new_codes = {str(k) for k in new_resps}
+
+    removed_codes = sorted(old_codes - new_codes)
+    added_codes = sorted(new_codes - old_codes)
+
+    old_2xx = {c for c in old_codes if c.startswith("2")}
+    new_2xx = {c for c in new_codes if c.startswith("2")}
+
+    # Handle 2xx replacement (e.g. 200 -> 201) as status_code_changed (warning),
+    # and complete removal of all 2xx responses as status_code_removed (breaking).
+    if removed_codes or added_codes:
+        removed_2xx = [c for c in removed_codes if c.startswith("2")]
+        added_2xx = [c for c in added_codes if c.startswith("2")]
+
+        if old_2xx and not new_2xx:
+            for code in removed_2xx:
+                _add_change(
+                    changes,
+                    "breaking",
+                    path,
+                    method,
+                    "status_code_removed",
+                    f"移除成功响应状态码 {code} 且无替代 2xx 响应。",
+                    f"response.{code}",
+                )
+        elif removed_2xx and added_2xx:
+            _add_change(
+                changes,
+                "warning",
+                path,
+                method,
+                "status_code_changed",
+                f"成功响应状态码由 {', '.join(removed_2xx)} 变更为 {', '.join(added_2xx)}。",
+                f"response.{','.join(added_2xx)}",
+            )
+            # Compare primary 2xx response schemas across the status code change
+            old_r = resolve_ref(old_resps[removed_2xx[0]], old_root)
+            new_r = resolve_ref(new_resps[added_2xx[0]], new_root)
+            _compare_response_content(
+                old_r, new_r, old_root, new_root, path, method, added_2xx[0], changes
+            )
+        else:
+            for code in removed_codes:
+                _add_change(
+                    changes,
+                    "warning",
+                    path,
+                    method,
+                    "status_code_changed",
+                    f"响应状态码 {code} 已移除。",
+                    f"response.{code}",
+                )
+            for code in added_codes:
+                _add_change(
+                    changes,
+                    "warning" if not code.startswith("2") else "safe",
+                    path,
+                    method,
+                    "status_code_changed" if not code.startswith("2") else "status_code_added",
+                    f"新增响应状态码 {code}。",
+                    f"response.{code}",
+                )
+
+    for code in sorted(old_codes & new_codes):
+        old_r = resolve_ref(old_resps[code], old_root)
+        new_r = resolve_ref(new_resps[code], new_root)
+        _compare_response_content(
+            old_r, new_r, old_root, new_root, path, method, code, changes
+        )
+
+
+def _compare_response_content(
+    old_r: Any,
+    new_r: Any,
+    old_root: dict[str, Any],
+    new_root: dict[str, Any],
+    path: str,
+    method: str,
+    code: str,
+    changes: list[dict[str, Any]],
+) -> None:
+    if not isinstance(old_r, dict) or not isinstance(new_r, dict):
+        return
+    old_content = old_r.get("content") or {}
+    new_content = new_r.get("content") or {}
+    for mt in sorted(set(old_content) | set(new_content)):
+        if mt not in new_content:
+            _add_change(
+                changes,
+                "breaking",
+                path,
+                method,
+                "media_type_removed",
+                f"响应 {code} 不再返回媒体类型 {mt}。",
+                f"response.{code}.{mt}",
+            )
+        elif mt not in old_content:
+            _add_change(
+                changes,
+                "safe",
+                path,
+                method,
+                "media_type_added",
+                f"响应 {code} 新增媒体类型 {mt}。",
+                f"response.{code}.{mt}",
+            )
+        else:
+            _compare_schemas(
+                (old_content[mt] or {}).get("schema", {}),
+                (new_content[mt] or {}).get("schema", {}),
+                old_root,
+                new_root,
+                path,
+                method,
+                f"response.{code}",
+                "response",
+                changes,
+            )
+
+
+def _compute_risk(changes: list[dict[str, Any]]) -> tuple[int, str, dict[str, int], str]:
+    """Compute 0-100 risk score, risk badge level, summary counts, and semver recommendation."""
+    summary = {"breaking": 0, "warning": 0, "safe": 0}
+    breaking_pts = 0
+    warning_pts = 0
+
+    for ch in changes:
+        lvl = ch["level"]
+        summary[lvl] = summary.get(lvl, 0) + 1
+        if lvl == "breaking":
+            breaking_pts += BREAKING_WEIGHTS.get(ch["kind"], 12)
+        elif lvl == "warning":
+            warning_pts += 7
+
+    warning_pts = min(35, warning_pts)
+    if summary["breaking"] > 0:
+        # Ensure at least 35 when any breaking change is present
+        risk_score = max(35, min(100, breaking_pts + warning_pts))
+        recommended_semver = "major"
+    elif summary["warning"] > 0:
+        risk_score = min(45, warning_pts)
+        recommended_semver = "minor"
+    elif summary["safe"] > 0:
+        risk_score = 0
+        recommended_semver = "minor"
+    else:
+        risk_score = 0
+        recommended_semver = "none"
+
+    if risk_score >= 60 or summary["breaking"] >= 2:
+        risk_level = "high"
+    elif risk_score >= 20 or summary["breaking"] == 1 or summary["warning"] > 0:
+        risk_level = "medium"
+    else:
+        risk_level = "low"
+
+    return risk_score, risk_level, summary, recommended_semver
+
+
+def compute_diff(
+    old_text: str, new_text: str, fmt: str = "auto"
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Parse both specs and compute semantic diff + metadata.
+
+    Returns (diff_result_dict, parsed_new_doc).
+    """
+    old_doc, old_fmt = parse_spec_text(old_text, fmt=fmt, side="old")
+    new_doc, new_fmt = parse_spec_text(new_text, fmt=fmt, side="new")
+
+    changes: list[dict[str, Any]] = []
+    old_paths = old_doc.get("paths") or {}
+    new_paths = new_doc.get("paths") or {}
+
+    is_standalone = bool(old_doc.get("_is_standalone_schema") or new_doc.get("_is_standalone_schema"))
+
+    for path in sorted(set(old_paths) | set(new_paths)):
+        if path not in new_paths:
+            _add_change(
+                changes,
+                "breaking",
+                path,
+                "ALL",
+                "path_removed",
+                f"路径 {path} 已从新版契约中完全删除。",
+                path,
+            )
+            continue
+        if path not in old_paths:
+            _add_change(
+                changes,
+                "safe",
+                path,
+                "ALL",
+                "path_added",
+                f"新增端点路径 {path}。",
+                path,
+            )
+            continue
+
+        old_item = old_paths[path] or {}
+        new_item = new_paths[path] or {}
+        old_methods = {m for m in HTTP_METHODS if m in old_item}
+        new_methods = {m for m in HTTP_METHODS if m in new_item}
+
+        for m in sorted(old_methods | new_methods):
+            method_label = "SCHEMA" if is_standalone else m.upper()
+            if m not in new_methods:
+                _add_change(
+                    changes,
+                    "breaking",
+                    path,
+                    method_label,
+                    "method_removed",
+                    f"端点 {method_label} {path} 已移除。",
+                    f"{method_label} {path}",
+                )
+            elif m not in old_methods:
+                _add_change(
+                    changes,
+                    "safe",
+                    path,
+                    method_label,
+                    "method_added",
+                    f"端点 {path} 新增 {method_label} 方法。",
+                    f"{method_label} {path}",
+                )
+            else:
+                _compare_operations(
+                    path,
+                    method_label,
+                    old_item,
+                    new_item,
+                    old_item[m] or {},
+                    new_item[m] or {},
+                    old_doc,
+                    new_doc,
+                    changes,
+                )
+
+    # Sort breaking first, then warning, then safe
+    order = {"breaking": 0, "warning": 1, "safe": 2}
+    changes.sort(key=lambda c: (order.get(c["level"], 9), c["path"], c["method"]))
+
+    risk_score, risk_level, summary, recommended_semver = _compute_risk(changes)
+
+    result = {
+        "risk_score": risk_score,
+        "risk_level": risk_level,
+        "recommended_semver": recommended_semver,
+        "detected_formats": {"old": old_fmt, "new": new_fmt},
+        "summary": summary,
+        "changes": changes,
+    }
+    return result, new_doc
