@@ -51,10 +51,15 @@ python3 scripts/run_project.py start devpost-developerweek-2027
 
 ## 4. 测试与验证结果 (Test Results)
 
-1. **项目单元测试 (`python3 -m unittest discover tests -v`)**：
-   - 10/10 用例全部通过（耗时 0.110s），覆盖：删路径=breaking、新增可选字段=safe、类型收窄/变更=breaking、枚举删值/状态码变更=warning、独立 JSON Schema 对比、`$ref`/数组/枚举/format Mock 生成、非法 JSON/YAML 行号定位报错、空输入与非 OpenAPI 报错、3 组内置示例全流程 API 调用。
-2. **隔离环境验证 (`python3 scripts/run_project.py test devpost-developerweek-2027`)**：
-   - 自动创建 `.venv` 并安装 `requirements.txt`，10/10 用例全部通过（耗时 0.100s）。
-3. **`run.json` 一键启动与健康检查验证 (`python3 scripts/run_project.py start devpost-developerweek-2027 --port 8015`)**：
-   - `GET /api/health` 返回 HTTP 200 `{"status":"ok","service":"ContractDiff","version":"1.0.0"}`。
-   - `GET /` 返回 HTTP 200，正常托管单页应用。
+1. **规范覆盖审计 ([COVERAGE.md](COVERAGE.md))**：
+   - 逐项核对规格说明书，修复了 5 处初始审计发现的局部缺口（非映射 `paths`/`components` 引发 500 而非行号定位 400、`oneOf`/`anyOf` 变体比较缺失、请求新增约束未检出、2xx+非2xx 混用状态码漏报、OpenAPI `examples` 与前端报错态按钮重置问题），最终未完成项为 **0 ⚠️ / 0 ❌**。
+2. **项目单元测试 (`python3 -m unittest discover -s tests -p "test_*.py" -v`)**：
+   - **14/14** 用例全部通过（覆盖原有 10 项核心测试及新增 4 项边界/修复测试）。
+3. **对照实验 (`python3 experiment.py`)**：
+   - 在 12 组标注的 OpenAPI 3.x / JSON Schema v1→v2 契约对上，对比基线（朴素字典+文本 diff）与 ContractDiff 语义引擎：
+     - Baseline：Precision `57.9%`、Recall `84.6%`、F1 `68.8%`、安全/格式变更误报率 `100.0%` (`5/5`)、SemVer 准确率 `50.0%` (`6/12`)、平均耗时 `4.179 ms`。
+     - ContractDiff：Precision `100.0%`、Recall `92.3%`、F1 `96.0%`、安全/格式变更误报率 `0.0%` (`0/5`)、SemVer 准确率 `91.7%` (`11/12`)、平均耗时 `1.581 ms`、API 成本 `$0.00`。
+     - 如实披露局限：新增正则 `pattern` 约束探测用例（1/13）未检出。
+4. **`run.json` 启动与健康检查验证**：
+   - 使用 `run.json` 中的命令模板启动 `uvicorn main:app`，`GET /api/health` 返回 HTTP 200 `{"status":"ok","service":"ContractDiff","version":"1.0.0"}`。
+5. **评委文档**：新增 [JUDGES.md](JUDGES.md) 提供零安装验证路径、一键本地启动及实验复现指引，并在 [README.md](README.md) 首屏补充对照实验核心指标与方法说明。

@@ -189,6 +189,12 @@ def generate_mock_responses(new_doc: dict[str, Any]) -> dict[str, Any]:
                 body = generate_schema_sample(media["schema"], new_doc, prop_name="root")
             elif isinstance(media, dict) and "example" in media:
                 body = media["example"]
+            elif isinstance(media, dict) and isinstance(media.get("examples"), dict) and media["examples"]:
+                first_ex = next(iter(media["examples"].values()))
+                if isinstance(first_ex, dict) and "value" in first_ex:
+                    body = first_ex["value"]
+                else:
+                    body = first_ex
             else:
                 body = {"status": "ok"} if status_code != "204" else None
 

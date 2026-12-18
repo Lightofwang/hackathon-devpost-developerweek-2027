@@ -122,6 +122,26 @@
     els.mockContainer.innerHTML = skeletonHtml;
   }
 
+  function resetResultsUI() {
+    els.countBreaking.textContent = "0";
+    els.countWarning.textContent = "0";
+    els.countSafe.textContent = "0";
+    els.semverBadge.textContent = "--";
+    els.riskBadge.classList.remove("risk-low", "risk-medium", "risk-high");
+    els.riskBadge.classList.add("risk-idle");
+    const riskLabelEl = els.riskBadge.querySelector(".risk-label");
+    if (riskLabelEl) riskLabelEl.textContent = "等待对比";
+    els.riskScore.textContent = "--";
+    els.btnExportMd.disabled = true;
+    els.btnCopyMd.disabled = true;
+    els.btnExportJson.disabled = true;
+    els.mockEndpointSelect.innerHTML = `<option value="">-- 无端点 --</option>`;
+    els.mockEndpointSelect.disabled = true;
+    els.btnCopyMock.disabled = true;
+    els.checklistDone.textContent = "0";
+    els.checklistTotal.textContent = "0";
+  }
+
   function updateHeaderTelemetry(data) {
     const { risk_score: score, risk_level: level, summary, recommended_semver: semver } = data;
     els.countBreaking.textContent = String(summary.breaking ?? 0);
@@ -333,6 +353,8 @@
       if (!resp.ok) {
         showError(data);
         state.diffData = null;
+        state.checkedMigrations = new Set();
+        resetResultsUI();
         els.changesContainer.innerHTML = `
           <div class="empty-state">
             <p class="empty-title">等待修复契约语法</p>
@@ -351,6 +373,8 @@
       renderMigrationChecklist();
       renderMockPreview();
     } catch (err) {
+      state.diffData = null;
+      resetResultsUI();
       showError({ error: `网络或服务请求失败: ${err.message}` });
     } finally {
       state.isRunning = false;
@@ -420,8 +444,32 @@
   }
 
   async function copyWithFeedback(buttonEl, text, originalLabel) {
-    try {
-      await navigator.clipboard.writeText(text);
+    let copied = false;
+    let lastErr = null;
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      try {
+        await navigator.clipboard.writeText(text);
+        copied = true;
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    if (!copied) {
+      try {
+        const helper = document.createElement("textarea");
+        helper.value = text;
+        helper.setAttribute("readonly", "");
+        helper.style.position = "fixed";
+        helper.style.opacity = "0";
+        document.body.appendChild(helper);
+        helper.select();
+        copied = document.execCommand("copy");
+        helper.remove();
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    if (copied) {
       const span = buttonEl.querySelector("span");
       if (span) {
         span.textContent = "已复制";
@@ -429,8 +477,10 @@
           span.textContent = originalLabel;
         }, 1600);
       }
-    } catch (err) {
-      showError({ error: `剪贴板写入失败，请手动复制或使用导出功能 (${err.message})` });
+    } else {
+      showError({
+        error: `剪贴板写入失败，请手动复制或使用导出功能 (${lastErr ? lastErr.message : "unsupported"})`,
+      });
     }
   }
 

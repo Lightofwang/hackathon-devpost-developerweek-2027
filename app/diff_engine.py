@@ -203,6 +203,36 @@ def _validate_and_normalize_doc(
             field="paths",
         )
 
+    if "components" in doc and doc["components"] is not None and not isinstance(doc["components"], dict):
+        raise SpecParseError(
+            side=side,
+            message=f"{side.upper()} 字段 'components' 必须是对象映射。",
+            line=_find_field_line(raw_text, "components") or 1,
+            column=1,
+            field="components",
+        )
+
+    if isinstance(doc.get("paths"), dict):
+        for path_key, path_item in doc["paths"].items():
+            if path_item is not None and not isinstance(path_item, dict):
+                raise SpecParseError(
+                    side=side,
+                    message=f"{side.upper()} 路径 '{path_key}' 的定义必须是对象映射。",
+                    line=_find_field_line(raw_text, str(path_key)) or _find_field_line(raw_text, "paths") or 1,
+                    column=1,
+                    field=f"paths.{path_key}",
+                )
+            if isinstance(path_item, dict):
+                for method_key in HTTP_METHODS:
+                    if method_key in path_item and path_item[method_key] is not None and not isinstance(path_item[method_key], dict):
+                        raise SpecParseError(
+                            side=side,
+                            message=f"{side.upper()} 操作 '{method_key.upper()} {path_key}' 必须是对象映射。",
+                            line=_find_field_line(raw_text, method_key) or _find_field_line(raw_text, str(path_key)) or 1,
+                            column=1,
+                            field=f"paths.{path_key}.{method_key}",
+                        )
+
     if "openapi" in doc:
         version = str(doc.get("openapi", ""))
         if not version.startswith("3."):
@@ -533,6 +563,27 @@ def _add_change(
     )
 
 
+def _variant_signature(variant: Any, root_doc: dict[str, Any]) -> str:
+    """Compute a readable canonical identifier for a oneOf/anyOf variant."""
+    if not isinstance(variant, dict):
+        return str(variant)
+    ref = variant.get("$ref")
+    if isinstance(ref, str) and ref.startswith("#/"):
+        return ref.split("/")[-1]
+    resolved = _merge_all_of(variant, root_doc, frozenset())
+    t = resolved.get("type")
+    fmt = resolved.get("format")
+    props = resolved.get("properties")
+    if isinstance(props, dict) and props:
+        keys = ",".join(sorted(props.keys())[:4])
+        return f"object({keys})"
+    if t and fmt:
+        return f"{t}<{fmt}>"
+    if t:
+        return str(t)
+    return json.dumps(resolved, sort_keys=True, ensure_ascii=False)[:64]
+
+
 def _compare_schemas(
     old_raw: Any,
     new_raw: Any,
@@ -649,6 +700,16 @@ def _compare_schemas(
                 f"{location} 请求字段新增格式约束 format={new_fmt}。",
                 location,
             )
+        elif direction == "response" and old_fmt and not new_fmt:
+            _add_change(
+                changes,
+                "warning",
+                path,
+                method,
+                "format_removed",
+                f"{location} 响应字段移除了格式约束 format={old_fmt}。",
+                location,
+            )
         elif old_fmt and new_fmt:
             _add_change(
                 changes,
@@ -657,6 +718,58 @@ def _compare_schemas(
                 method,
                 "format_narrowed",
                 f"{location} 格式由 {old_fmt} 变更为 {new_fmt}。",
+                location,
+            )
+
+    # 3b. Polymorphic oneOf / anyOf variant checks
+    for poly_key in ("oneOf", "anyOf"):
+        old_vars = old_s.get(poly_key)
+        new_vars = new_s.get(poly_key)
+        if isinstance(old_vars, list) and isinstance(new_vars, list):
+            old_sigs = [_variant_signature(v, old_root) for v in old_vars]
+            new_sigs = [_variant_signature(v, new_root) for v in new_vars]
+            removed_sigs = [s for s in old_sigs if s not in new_sigs]
+            added_sigs = [s for s in new_sigs if s not in old_sigs]
+            for sig in removed_sigs:
+                lvl = "breaking" if direction == "request" else "warning"
+                _add_change(
+                    changes,
+                    lvl,
+                    path,
+                    method,
+                    "variant_removed",
+                    f"{location} {poly_key} 移除联合变体：{sig}。",
+                    location,
+                )
+            for sig in added_sigs:
+                lvl = "safe" if direction == "request" else "warning"
+                _add_change(
+                    changes,
+                    lvl,
+                    path,
+                    method,
+                    "variant_added",
+                    f"{location} {poly_key} 新增联合变体：{sig}。",
+                    location,
+                )
+        elif isinstance(old_vars, list) and not isinstance(new_vars, list):
+            _add_change(
+                changes,
+                "breaking",
+                path,
+                method,
+                "variant_removed",
+                f"{location} 移除了 {poly_key} 多态联合定义。",
+                location,
+            )
+        elif not isinstance(old_vars, list) and isinstance(new_vars, list):
+            _add_change(
+                changes,
+                "warning",
+                path,
+                method,
+                "variant_added",
+                f"{location} 新增了 {poly_key} 多态联合定义。",
                 location,
             )
 
@@ -718,7 +831,17 @@ def _compare_schemas(
             ("minItems", "gt", "最小元素数收紧"),
             ("maxItems", "lt", "最大元素数收紧"),
         ):
-            if key in old_s and key in new_s and isinstance(old_s[key], (int, float)) and isinstance(new_s[key], (int, float)):
+            if key not in old_s and key in new_s and isinstance(new_s[key], (int, float)):
+                _add_change(
+                    changes,
+                    "breaking",
+                    path,
+                    method,
+                    "constraint_narrowed",
+                    f"{location} 新增请求约束 ({key}: {new_s[key]})。",
+                    location,
+                )
+            elif key in old_s and key in new_s and isinstance(old_s[key], (int, float)) and isinstance(new_s[key], (int, float)):
                 tightened = (new_s[key] > old_s[key]) if op == "gt" else (new_s[key] < old_s[key])
                 if tightened:
                     _add_change(
@@ -1112,6 +1235,26 @@ def _compare_operations(
             _compare_response_content(
                 old_r, new_r, old_root, new_root, path, method, added_2xx[0], changes
             )
+            for code in [c for c in removed_codes if not c.startswith("2")]:
+                _add_change(
+                    changes,
+                    "warning",
+                    path,
+                    method,
+                    "status_code_changed",
+                    f"响应状态码 {code} 已移除。",
+                    f"response.{code}",
+                )
+            for code in [c for c in added_codes if not c.startswith("2")]:
+                _add_change(
+                    changes,
+                    "warning",
+                    path,
+                    method,
+                    "status_code_changed",
+                    f"新增响应状态码 {code}。",
+                    f"response.{code}",
+                )
         else:
             for code in removed_codes:
                 _add_change(

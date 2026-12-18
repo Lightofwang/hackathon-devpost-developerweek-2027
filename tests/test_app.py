@@ -355,6 +355,174 @@ class TestInvalidInputAndAPI(unittest.TestCase):
         self.assertEqual(ctx2.exception.side, "old")
         self.assertEqual(ctx2.exception.field, "openapi/paths")
 
+    def test_non_mapping_path_or_operation_returns_400_with_location(self):
+        good_yaml = "openapi: 3.0.3\npaths:\n  /ping:\n    get:\n      responses:\n        '200':\n          description: ok\n"
+        bad_path_yaml = "openapi: 3.0.3\npaths:\n  /users: 123\n"
+        resp1 = self.client.post(
+            "/api/diff",
+            json={"old": bad_path_yaml, "new": good_yaml, "format": "yaml"},
+        )
+        self.assertEqual(resp1.status_code, 400)
+        err1 = resp1.json()
+        self.assertEqual(err1["side"], "old")
+        self.assertEqual(err1["field"], "paths./users")
+        self.assertEqual(err1["line"], 3)
+
+        bad_op_yaml = "openapi: 3.0.3\npaths:\n  /users:\n    get: 456\n"
+        resp2 = self.client.post(
+            "/api/diff",
+            json={"old": good_yaml, "new": bad_op_yaml, "format": "yaml"},
+        )
+        self.assertEqual(resp2.status_code, 400)
+        err2 = resp2.json()
+        self.assertEqual(err2["side"], "new")
+        self.assertEqual(err2["field"], "paths./users.get")
+        self.assertEqual(err2["line"], 4)
+
+
+class TestExtendedSemanticRules(unittest.TestCase):
+    def test_oneof_variant_removed_is_breaking(self):
+        old_spec = _make_openapi(
+            {
+                "/pay": {
+                    "post": {
+                        "requestBody": {
+                            "required": True,
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "oneOf": [
+                                            {"$ref": "#/components/schemas/Card"},
+                                            {"$ref": "#/components/schemas/Bank"},
+                                        ]
+                                    }
+                                }
+                            },
+                        },
+                        "responses": {"200": {"description": "ok"}},
+                    }
+                }
+            },
+            schemas={
+                "Card": {"type": "object", "properties": {"pan": {"type": "string"}}},
+                "Bank": {"type": "object", "properties": {"iban": {"type": "string"}}},
+            },
+        )
+        new_spec = _make_openapi(
+            {
+                "/pay": {
+                    "post": {
+                        "requestBody": {
+                            "required": True,
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "oneOf": [
+                                            {"$ref": "#/components/schemas/Card"},
+                                        ]
+                                    }
+                                }
+                            },
+                        },
+                        "responses": {"200": {"description": "ok"}},
+                    }
+                }
+            },
+            schemas={
+                "Card": {"type": "object", "properties": {"pan": {"type": "string"}}},
+            },
+        )
+        result, _ = compute_diff(old_spec, new_spec, fmt="json")
+        kinds = [(c["level"], c["kind"]) for c in result["changes"]]
+        self.assertIn(("breaking", "variant_removed"), kinds)
+
+    def test_newly_added_request_constraint_is_breaking(self):
+        old_spec = _make_openapi(
+            {
+                "/notes": {
+                    "post": {
+                        "requestBody": {
+                            "required": True,
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": {"title": {"type": "string"}},
+                                    }
+                                }
+                            },
+                        },
+                        "responses": {"200": {"description": "ok"}},
+                    }
+                }
+            }
+        )
+        new_spec = _make_openapi(
+            {
+                "/notes": {
+                    "post": {
+                        "requestBody": {
+                            "required": True,
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": {
+                                            "title": {"type": "string", "maxLength": 80}
+                                        },
+                                    }
+                                }
+                            },
+                        },
+                        "responses": {"200": {"description": "ok"}},
+                    }
+                }
+            }
+        )
+        result, _ = compute_diff(old_spec, new_spec, fmt="json")
+        self.assertEqual(result["summary"]["breaking"], 1)
+        self.assertEqual(result["changes"][0]["kind"], "constraint_narrowed")
+
+    def test_mixed_2xx_and_non_2xx_status_changes_and_examples_mock(self):
+        old_spec = _make_openapi(
+            {
+                "/jobs": {
+                    "post": {
+                        "responses": {
+                            "200": {"description": "ok"},
+                            "404": {"description": "not found"},
+                        }
+                    }
+                }
+            }
+        )
+        new_spec = _make_openapi(
+            {
+                "/jobs": {
+                    "post": {
+                        "responses": {
+                            "201": {
+                                "description": "created",
+                                "content": {
+                                    "application/json": {
+                                        "examples": {
+                                            "queued": {"value": {"job_id": "job_123", "queued": True}}
+                                        }
+                                    }
+                                },
+                            }
+                        }
+                    }
+                }
+            }
+        )
+        result, new_doc = compute_diff(old_spec, new_spec, fmt="json")
+        details = [c["detail"] for c in result["changes"]]
+        self.assertTrue(any("200" in d and "201" in d for d in details))
+        self.assertTrue(any("404" in d for d in details))
+        mock = generate_mock_responses(new_doc)
+        self.assertEqual(mock["sample"], {"job_id": "job_123", "queued": True})
+
 
 if __name__ == "__main__":
     unittest.main()

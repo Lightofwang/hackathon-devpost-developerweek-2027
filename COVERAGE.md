@@ -1,0 +1,40 @@
+# Spec Coverage Audit (`COVERAGE.md`)
+
+Audited against `/home/ubuntu/HackathonHub/site/data/specs/devpost-developerweek-2027/spec.md` (and local `SPEC.md`).
+All partial gaps uncovered during the initial audit have been fixed and covered by unit tests in `tests/test_app.py` (14/14 passing). **Final incomplete items: 0 partial, 0 missing.**
+
+## 1. Feature, API & UI Coverage Matrix
+
+| Category | Spec Requirement | Final Status | Implementation Evidence (File / Symbol) |
+| :--- | :--- | :---: | :--- |
+| **Core Feature 1** | 双版本输入：左右双栏粘贴 YAML / JSON | ✅ | `frontend/index.html` (`#editor-old`, `#editor-new`), `frontend/app.js` (`els.editorOld`, `els.editorNew`), `app/diff_engine.py` (`parse_spec_text`) |
+| **Core Feature 1** | 上传文件（YAML / JSON / Schema） | ✅ | `frontend/index.html` (`#file-old`, `#file-new`), `frontend/app.js` (`bindFileUpload`) |
+| **Core Feature 1** | 内置三组示例（一键载入 v1/v2） | ✅ | `app/examples.py` (`EXAMPLES`), `main.py` (`get_examples`), `frontend/app.js` (`initExamples`, `loadExample`) |
+| **Core Feature 2** | 语义 Diff 引擎：路径 / 方法 / 参数 / 请求体 / 响应 / 字段类型对比（含 `$ref` / `allOf` / `oneOf` / `anyOf`） | ✅ | `app/diff_engine.py` (`compute_diff`, `_compare_operations`, `_compare_response_content`, `_compare_schemas`, `_merge_all_of`, `resolve_ref`, `_variant_signature`) |
+| **Core Feature 2** | 分类规则：`breaking`（删路径、删必填字段、类型收窄、必填新增、变体移除、约束收紧） | ✅ | `app/diff_engine.py` (`compute_diff`, `_compare_schemas`, `_compare_operations`, `BREAKING_WEIGHTS`) |
+| **Core Feature 2** | 分类规则：`warning`（枚举删值、状态码变化、响应放宽/格式移除） | ✅ | `app/diff_engine.py` (`_compare_schemas`, `_compare_operations`) |
+| **Core Feature 2** | 分类规则：`safe`（新增可选字段、新路径、请求放宽） | ✅ | `app/diff_engine.py` (`compute_diff`, `_compare_schemas`, `_compare_operations`) |
+| **Core Feature 3** | 风险评分：0–100 风险分与红/黄/绿徽章 | ✅ | `app/diff_engine.py` (`_compute_risk`), `frontend/app.js` (`updateHeaderTelemetry`), `frontend/style.css` (`.risk-high`, `.risk-medium`, `.risk-low`) |
+| **Core Feature 4** | 迁移清单：可勾选迁移动作（客户端改法、兼容策略、SemVer bump） | ✅ | `app/diff_engine.py` (`_build_migration`), `frontend/app.js` (`renderMigrationChecklist`, `updateChecklistCounter`) |
+| **Core Feature 5** | Mock 响应：按新版 schema / example / examples 生成示例 JSON 并一键复制 | ✅ | `app/mock_gen.py` (`generate_mock_responses`, `generate_schema_sample`), `frontend/app.js` (`renderMockPreview`, `drawSelectedMock`, `copyWithFeedback`, `#btn-copy-mock`) |
+| **Core Feature 6** | 报告导出：Markdown / JSON 导出与 PR 报告复制 | ✅ | `frontend/app.js` (`buildMarkdownReport`, `downloadFile`, `#btn-export-md`, `#btn-copy-md`, `#btn-export-json`) |
+| **REST API** | `POST /api/diff` (`{old, new, format}` -> `{risk_score, summary, changes, mock}`) | ✅ | `main.py` (`DiffRequest`, `run_diff`) |
+| **REST API** | `GET /api/examples`（返回内置示例对列表） | ✅ | `main.py` (`get_examples`), `app/examples.py` (`EXAMPLES`) |
+| **REST API** | `GET /api/health`（健康检查） | ✅ | `main.py` (`health_check`), `run.json` (`health_url: "/api/health"`) |
+| **Frontend UI** | 顶部标题 + 风险徽章 | ✅ | `frontend/index.html` (`.topbar`, `#risk-badge`, `#risk-score`) |
+| **Frontend UI** | 中部左右双编辑器 + 中央「开始对比」+ `Ctrl+Enter` 快捷键 | ✅ | `frontend/index.html` (`.editors-workspace`, `#btn-run-diff`), `frontend/app.js` (`keydown` listener) |
+| **Frontend UI** | 下方三栏结果：变更列表（等级过滤）、迁移清单、Mock 预览；深色主题 | ✅ | `frontend/index.html` (`.results-grid`, `.filter-tabs`, `#changes-container`, `#migration-container`, `#mock-container`), `frontend/style.css` (`--bg-canvas: #0c0f14`) |
+| **Non-Functional** | 本地零付费运行 (`pip install -r requirements.txt && uvicorn main:app --port 8000`) | ✅ | `requirements.txt`, `main.py`, `run.json` |
+| **Non-Functional** | 解析失败定位到行/字段的友好错误，不白屏 | ✅ | `app/diff_engine.py` (`SpecParseError`, `_validate_and_normalize_doc`, `_find_field_line`), `frontend/app.js` (`showError`, `focusEditorLine`, `resetResultsUI`) |
+| **Non-Functional** | 单元测试覆盖 diff 分类规则与 mock 生成 | ✅ | `tests/test_app.py` (`TestDiffEngineRules`, `TestMockGenerator`, `TestInvalidInputAndAPI`, `TestExtendedSemanticRules`) |
+| **Non-Functional** | 根目录含 MIT `LICENSE`、`run.json`、`README.md` | ✅ | `LICENSE`, `run.json`, `README.md` |
+
+## 2. Initial Audit Gaps Found & Fixed
+
+During the strict audit, five partial gaps were identified and fixed before finalizing this checklist:
+
+1. **Non-mapping path/operation crash (`app/diff_engine.py`)**: `_validate_and_normalize_doc` only checked that top-level `paths` was a dict; non-dict path items (`paths: { /users: 123 }`) or operations (`get: 456`) caused a `TypeError` (HTTP 500) in `compute_diff`. Fixed by validating `components`, each `paths[path_key]`, and each `HTTP_METHODS` entry with `SpecParseError` and `_find_field_line` (`test_non_mapping_path_or_operation_returns_400_with_location`).
+2. **Unimplemented `oneOf` / `anyOf` comparison (`app/diff_engine.py`)**: `variant_removed` existed in `BREAKING_WEIGHTS` and `_build_migration`, yet `_compare_schemas` did not compare `oneOf`/`anyOf` variant lists. Fixed via `_variant_signature` and polymorphic variant diffing (`test_oneof_variant_removed_is_breaking`).
+3. **Newly added request constraints missed (`app/diff_engine.py`)**: `_compare_schemas` only compared `minLength`/`maxLength`/`minimum`/`maximum`/`minItems`/`maxItems` when present in both specs, missing constraints newly added in v2 requests. Fixed (`test_newly_added_request_constraint_is_breaking`).
+4. **Mixed 2xx + non-2xx status code changes & response `format` removal (`app/diff_engine.py`)**: When a 2xx code changed (`200 -> 201`) in the same operation as a non-2xx removal (`404`), the non-2xx change was skipped; also response `format` removal produced no warning. Fixed (`test_mixed_2xx_and_non_2xx_status_changes_and_examples_mock`).
+5. **OpenAPI `examples` map & UI error-state stale buttons (`app/mock_gen.py`, `frontend/app.js`)**: Added `media["examples"]` fallback in `generate_mock_responses`; added `resetResultsUI()` in `frontend/app.js` so stale risk badges and export/mock buttons are cleared/disabled on parse errors, plus a `document.execCommand("copy")` fallback in `copyWithFeedback()`.
