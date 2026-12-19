@@ -5,6 +5,7 @@
     examples: [],
     activeExampleId: null,
     activeFilter: "all",
+    searchQuery: "",
     diffData: null,
     checkedMigrations: new Set(),
     isRunning: false,
@@ -39,6 +40,8 @@
     migrationContainer: document.getElementById("migration-container"),
     checklistDone: document.getElementById("checklist-done"),
     checklistTotal: document.getElementById("checklist-total"),
+    btnToggleAllMigrations: document.getElementById("btn-toggle-all-migrations"),
+    changeSearch: document.getElementById("change-search"),
     mockEndpointSelect: document.getElementById("mock-endpoint-select"),
     mockContainer: document.getElementById("mock-container"),
     btnCopyMock: document.getElementById("btn-copy-mock"),
@@ -61,6 +64,13 @@
     const text = textarea.value;
     const count = text ? text.split(/\r?\n/).length : 0;
     labelEl.textContent = `${count} 行`;
+  }
+
+  function clearActiveExamplePill() {
+    state.activeExampleId = null;
+    els.examplesList.querySelectorAll(".example-pill").forEach((btn) => {
+      btn.classList.remove("active");
+    });
   }
 
   function clearError() {
@@ -140,6 +150,33 @@
     els.btnCopyMock.disabled = true;
     els.checklistDone.textContent = "0";
     els.checklistTotal.textContent = "0";
+    if (els.btnToggleAllMigrations) {
+      els.btnToggleAllMigrations.disabled = true;
+      els.btnToggleAllMigrations.textContent = "全部勾选";
+    }
+    updateFilterTabLabels(null);
+  }
+
+  function updateFilterTabLabels(summary) {
+    const labels = {
+      all: "全部",
+      breaking: "Breaking",
+      warning: "Warning",
+      safe: "Safe",
+    };
+    const total = summary
+      ? (summary.breaking ?? 0) + (summary.warning ?? 0) + (summary.safe ?? 0)
+      : null;
+    els.filterTabs.forEach((tab) => {
+      const key = tab.getAttribute("data-filter") || "all";
+      const base = labels[key] || key;
+      if (!summary) {
+        tab.textContent = base;
+      } else {
+        const count = key === "all" ? total : (summary[key] ?? 0);
+        tab.textContent = `${base} (${count})`;
+      }
+    });
   }
 
   function updateHeaderTelemetry(data) {
@@ -166,21 +203,34 @@
     els.btnExportMd.disabled = false;
     els.btnCopyMd.disabled = false;
     els.btnExportJson.disabled = false;
+    updateFilterTabLabels(summary);
   }
 
   function renderChanges() {
     if (!state.diffData) return;
     const allChanges = state.diffData.changes || [];
-    const filtered =
+    const byLevel =
       state.activeFilter === "all"
         ? allChanges
         : allChanges.filter((c) => c.level === state.activeFilter);
+    const q = state.searchQuery.trim().toLowerCase();
+    const filtered = q
+      ? byLevel.filter(
+          (c) =>
+            String(c.path || "").toLowerCase().includes(q) ||
+            String(c.method || "").toLowerCase().includes(q) ||
+            String(c.kind || "").toLowerCase().includes(q) ||
+            String(c.detail || "").toLowerCase().includes(q)
+        )
+      : byLevel;
 
     if (filtered.length === 0) {
       const msg =
         allChanges.length === 0
           ? "两版契约语义完全一致，未检测到任何差异。"
-          : `当前过滤等级 (${state.activeFilter.toUpperCase()}) 下无变更条目。`;
+          : q
+            ? `没有匹配 "${state.searchQuery.trim()}" 的变更条目。`
+            : `当前过滤等级 (${state.activeFilter.toUpperCase()}) 下无变更条目。`;
       els.changesContainer.innerHTML = `
         <div class="empty-state">
           <p class="empty-title">无匹配变更</p>
@@ -218,6 +268,10 @@
     ).length;
     els.checklistTotal.textContent = String(total);
     els.checklistDone.textContent = String(done);
+    if (els.btnToggleAllMigrations) {
+      els.btnToggleAllMigrations.disabled = total === 0;
+      els.btnToggleAllMigrations.textContent = total > 0 && done === total ? "全部取消" : "全部勾选";
+    }
   }
 
   function renderMigrationChecklist() {
@@ -323,10 +377,11 @@
     const entry = (state.diffData.mock.endpoints || {})[ep];
     if (!entry) return;
     const prettyJson = JSON.stringify(entry.body, null, 2);
+    const mediaType = entry.media_type || "application/json";
     els.mockContainer.innerHTML = `
       <div class="mock-meta-bar mono">
         <span>${escapeHtml(ep)}</span>
-        <span>HTTP ${escapeHtml(entry.status)} · application/json</span>
+        <span>HTTP ${escapeHtml(entry.status)} · ${escapeHtml(mediaType)}</span>
       </div>
       <pre class="mock-pre mono" id="mock-json-pre">${escapeHtml(prettyJson)}</pre>
     `;
@@ -374,8 +429,18 @@
       renderMockPreview();
     } catch (err) {
       state.diffData = null;
+      state.checkedMigrations = new Set();
       resetResultsUI();
       showError({ error: `网络或服务请求失败: ${err.message}` });
+      const errHtml = `
+        <div class="empty-state">
+          <p class="empty-title">请求未完成</p>
+          <p class="empty-hint">请检查本地服务状态后重试。</p>
+        </div>
+      `;
+      els.changesContainer.innerHTML = errHtml;
+      els.migrationContainer.innerHTML = errHtml;
+      els.mockContainer.innerHTML = errHtml;
     } finally {
       state.isRunning = false;
       els.btnRunDiff.disabled = false;
@@ -538,6 +603,7 @@
       reader.onload = () => {
         targetTextarea.value = String(reader.result || "");
         updateLineCount(targetTextarea, lineLabel);
+        clearActiveExamplePill();
         clearError();
       };
       reader.readAsText(file, "utf-8");
@@ -546,8 +612,14 @@
   }
 
   // Wire up events
-  els.editorOld.addEventListener("input", () => updateLineCount(els.editorOld, els.oldLines));
-  els.editorNew.addEventListener("input", () => updateLineCount(els.editorNew, els.newLines));
+  els.editorOld.addEventListener("input", () => {
+    updateLineCount(els.editorOld, els.oldLines);
+    clearActiveExamplePill();
+  });
+  els.editorNew.addEventListener("input", () => {
+    updateLineCount(els.editorNew, els.newLines);
+    clearActiveExamplePill();
+  });
 
   bindFileUpload(els.fileOld, els.editorOld, els.oldLines);
   bindFileUpload(els.fileNew, els.editorNew, els.newLines);
@@ -555,12 +627,14 @@
   els.btnClearOld.addEventListener("click", () => {
     els.editorOld.value = "";
     updateLineCount(els.editorOld, els.oldLines);
+    clearActiveExamplePill();
     clearError();
   });
 
   els.btnClearNew.addEventListener("click", () => {
     els.editorNew.value = "";
     updateLineCount(els.editorNew, els.newLines);
+    clearActiveExamplePill();
     clearError();
   });
 
@@ -596,6 +670,34 @@
       renderChanges();
     });
   });
+
+  if (els.changeSearch) {
+    els.changeSearch.addEventListener("input", (ev) => {
+      state.searchQuery = ev.target.value || "";
+      renderChanges();
+    });
+  }
+
+  if (els.btnToggleAllMigrations) {
+    els.btnToggleAllMigrations.addEventListener("click", () => {
+      if (!state.diffData) return;
+      const actionable = (state.diffData.changes || []).filter(
+        (c) => c.level === "breaking" || c.level === "warning"
+      );
+      if (!actionable.length) return;
+      const allChecked = actionable.every((item, idx) =>
+        state.checkedMigrations.has(migrationItemKey(item, idx))
+      );
+      if (allChecked) {
+        state.checkedMigrations.clear();
+      } else {
+        actionable.forEach((item, idx) => {
+          state.checkedMigrations.add(migrationItemKey(item, idx));
+        });
+      }
+      renderMigrationChecklist();
+    });
+  }
 
   els.mockEndpointSelect.addEventListener("change", drawSelectedMock);
 

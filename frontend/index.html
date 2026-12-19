@@ -216,11 +216,20 @@
             <h2 id="heading-changes">语义变更清单</h2>
             <p class="result-sub">按路径、参数、请求体与响应字段逐项分类</p>
           </div>
-          <div class="filter-tabs" role="tablist" aria-label="按风险等级过滤">
-            <button class="filter-tab active" data-filter="all" type="button" role="tab" aria-selected="true">全部</button>
-            <button class="filter-tab" data-filter="breaking" type="button" role="tab" aria-selected="false">Breaking</button>
-            <button class="filter-tab" data-filter="warning" type="button" role="tab" aria-selected="false">Warning</button>
-            <button class="filter-tab" data-filter="safe" type="button" role="tab" aria-selected="false">Safe</button>
+          <div class="changes-controls">
+            <div class="filter-tabs" role="tablist" aria-label="按风险等级过滤">
+              <button class="filter-tab active" data-filter="all" type="button" role="tab" aria-selected="true">全部</button>
+              <button class="filter-tab" data-filter="breaking" type="button" role="tab" aria-selected="false">Breaking</button>
+              <button class="filter-tab" data-filter="warning" type="button" role="tab" aria-selected="false">Warning</button>
+              <button class="filter-tab" data-filter="safe" type="button" role="tab" aria-selected="false">Safe</button>
+            </div>
+            <input
+              id="change-search"
+              class="search-input mono"
+              type="search"
+              placeholder="过滤路径 / 字段 / kind..."
+              aria-label="按路径、字段或变更类型过滤"
+            />
           </div>
         </div>
         <div id="changes-container" class="result-body">
@@ -245,8 +254,13 @@
             <h2 id="heading-migration">迁移检查表</h2>
             <p class="result-sub">客户端改法、兼容策略与 SemVer 建议</p>
           </div>
-          <div class="checklist-progress mono">
-            <span id="checklist-done">0</span>/<span id="checklist-total">0</span> 已完成
+          <div class="checklist-controls">
+            <div class="checklist-progress mono">
+              <span id="checklist-done">0</span>/<span id="checklist-total">0</span> 已完成
+            </div>
+            <button id="btn-toggle-all-migrations" class="btn btn-ghost btn-compact" type="button" disabled>
+              全部勾选
+            </button>
           </div>
         </div>
         <div id="migration-container" class="result-body">
