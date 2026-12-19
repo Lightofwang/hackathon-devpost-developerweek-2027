@@ -6,20 +6,21 @@ ContractDiff 面向 API 开发者与平台团队：粘贴或上传两版 OpenAPI
 
 ## Controlled Experiment Results (`experiment.py`)
 
-| System | Breaking Precision | Breaking Recall | Breaking F1 | Safe/Cosmetic False-Alarm Rate | SemVer Accuracy | Avg Latency | API Cost |
+| System | Breaking P / R / F1 | Warning F1 | Safe/Cosmetic False-Alarm | Direction-Aware | SemVer Accuracy | Avg Latency | API Cost |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Baseline** (Naive Dict + Unified Text Diff) | 57.9% | 84.6% | 68.8% | 100.0% (5/5) | 50.0% (6/12) | 4.179 ms | $0.00 |
-| **ContractDiff** (Semantic Engine) | **100.0%** | **92.3%** | **96.0%** | **0.0% (0/5)** | **91.7% (11/12)** | **1.581 ms** | **$0.00** |
+| **Baseline-1** (Naive Dict + Text Diff) | 56.5% / 65.0% / 60.5% | 0.0% | 100.0% (7/7) | 16.7% (1/6) | 44.4% (8/18) | 5.581 ms | $0.00 |
+| **Baseline-2** (Canonical AST Structural Diff) | 66.7% / 100.0% / 80.0% | 80.0% | 85.7% (6/7) | 33.3% (2/6) | 66.7% (12/18) | 3.801 ms | $0.00 |
+| **ContractDiff** (Semantic Engine) | **100.0% / 95.0% / 97.4%** | **100.0%** | **0.0% (0/7)** | **100.0% (6/6)** | **94.4% (17/18)** | **1.012 ms** | **$0.00** |
 
-**Method Note & Honest Disclosure:** `python3 experiment.py` evaluates both approaches on the exact same 12 labeled OpenAPI 3.x / JSON Schema v1→v2 pairs (covering the 3 built-in examples, YAML↔JSON reformatting, `$ref` target renames, `allOf` flattening equivalence, `oneOf` variant removal, request/response directionality flips, constraint narrowing, and type widening). All runs execute locally on CPU (`$0.00` external API cost). **Known failure disclosed:** ContractDiff missed 1/13 breaking changes (`regex_pattern_added_limitation`, where a request string field added a regex `pattern`) because `_compare_schemas` checks numeric/length/item bounds, `enum`, and `format`, but does not yet evaluate regex `pattern` narrowing or external HTTP/file `$ref` URLs.
+**Method Note & Honest Disclosure:** `python3 experiment.py` evaluates all three approaches on the exact same 18 labeled OpenAPI 3.x / JSON Schema v1→v2 pairs (covering the 3 built-in examples, YAML↔JSON reformatting, `$ref` target renames, `allOf` flattening equivalence, `oneOf` variant removal and inner-variant changes, `readOnly`/`writeOnly` shared schemas, OpenAPI 3.1 `type: ["string","null"]` and `const`, `pattern`/`multipleOf`/`uniqueItems`/`additionalProperties` constraints, `deprecated` warnings, and directionality flips). All runs execute locally on CPU (`$0.00` external API cost). **Known failure disclosed:** ContractDiff missed 1/20 breaking changes (`external_file_ref_limitation`, where a schema `$ref` points to an external file `./common/address_v2.yaml#/Address`) because local parsing intentionally does not perform filesystem or HTTP `$ref` fetches.
 
 ## 核心能力
 
 - **双版本输入**：左右双栏编辑器支持 YAML / JSON 粘贴或文件上传，内置 3 组真实 API 演进示例一键载入。
-- **语义 Diff 引擎**：逐项解析路径、HTTP 方法、参数、RequestBody、Response 与字段类型（含 `$ref` / `allOf` / `oneOf` / `anyOf` / 嵌套对象 / 数组），精准分类为 `breaking`、`warning`、`safe`。
+- **语义 Diff 引擎**：逐项解析路径、HTTP 方法、参数、RequestBody、Response 与字段类型（含 `$ref` / `allOf` / `oneOf` / `anyOf` 变体内部递归对比、`readOnly`/`writeOnly` 方向隔离、`pattern`/`multipleOf`/`uniqueItems`/`additionalProperties`/`const`/`deprecated`、OpenAPI 3.1 可空类型数组），精准分类为 `breaking`、`warning`、`safe`。
 - **0–100 风险评分与徽章**：结合破坏性变更数量与影响面计算风险分，呈现高/中/低风险徽章与 SemVer 建议。
-- **可勾选迁移检查表**：为每条 `breaking` / `warning` 变更生成客户端改法与兼容策略。
-- **Mock 响应生成**：依据新版 Schema 自动合成示例 JSON（支持 `example` / `examples` / `default` / `enum` / `format`），支持端点切换与一键复制。
+- **可勾选迁移检查表**：为每条 `breaking` / `warning` 变更生成客户端改法与兼容策略，支持按路径/字段搜索过滤与一键全选/重置。
+- **Mock 响应生成**：依据新版 Schema 自动合成示例 JSON（支持 `example` / `examples` / `const` / `default` / `enum` / `format`、`maxLength`/`multipleOf` 约束与自动过滤 `writeOnly` 字段），支持端点切换与一键复制。
 - **PR 报告导出**：支持一键下载或复制 Markdown / JSON 审查报告。
 
 ## 本地快速启动

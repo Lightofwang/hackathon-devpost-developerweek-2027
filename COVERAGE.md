@@ -1,7 +1,7 @@
 # Spec Coverage Audit (`COVERAGE.md`)
 
 Audited against `/home/ubuntu/HackathonHub/site/data/specs/devpost-developerweek-2027/spec.md` (and local `SPEC.md`).
-All partial gaps uncovered during the initial audit have been fixed and covered by unit tests in `tests/test_app.py` (14/14 passing). **Final incomplete items: 0 partial, 0 missing.**
+All partial gaps uncovered during the initial audit and subsequent improvement round have been verified and covered by unit tests in `tests/test_app.py` (17/17 passing). **Final incomplete items: 0 partial, 0 missing.**
 
 ## 1. Feature, API & UI Coverage Matrix
 
@@ -38,3 +38,9 @@ During the strict audit, five partial gaps were identified and fixed before fina
 3. **Newly added request constraints missed (`app/diff_engine.py`)**: `_compare_schemas` only compared `minLength`/`maxLength`/`minimum`/`maximum`/`minItems`/`maxItems` when present in both specs, missing constraints newly added in v2 requests. Fixed (`test_newly_added_request_constraint_is_breaking`).
 4. **Mixed 2xx + non-2xx status code changes & response `format` removal (`app/diff_engine.py`)**: When a 2xx code changed (`200 -> 201`) in the same operation as a non-2xx removal (`404`), the non-2xx change was skipped; also response `format` removal produced no warning. Fixed (`test_mixed_2xx_and_non_2xx_status_changes_and_examples_mock`).
 5. **OpenAPI `examples` map & UI error-state stale buttons (`app/mock_gen.py`, `frontend/app.js`)**: Added `media["examples"]` fallback in `generate_mock_responses`; added `resetResultsUI()` in `frontend/app.js` so stale risk badges and export/mock buttons are cleared/disabled on parse errors, plus a `document.execCommand("copy")` fallback in `copyWithFeedback()`.
+
+## 3. Improvement Round Deepening & Coverage Additions
+
+1. **Richer OpenAPI 3.x / JSON Schema constraints (`app/diff_engine.py`, `tests/test_app.py`)**: Added detection for regex `pattern`, `additionalProperties: false`, `uniqueItems: true`, `multipleOf`, `exclusiveMinimum`/`exclusiveMaximum` (boolean & numeric), `const`, and `deprecated: true` on operations/parameters/properties (`test_pattern_additional_properties_unique_items_and_multiple_of`, `test_oneof_matched_variant_inner_change_and_deprecated_warning`).
+2. **Directionality & Polymorphic Variant Deepening (`app/diff_engine.py`, `app/mock_gen.py`)**: Added `readOnly`/`writeOnly` direction shielding on shared schemas, recursive inner-schema diffing across matched `oneOf`/`anyOf` variants, deep property merging in `_merge_all_of`, and `writeOnly` filtering + `const`/`maxLength`/`multipleOf` awareness in `generate_schema_sample` (`test_readonly_writeonly_and_mock_respects_writeonly_const_maxlen`).
+3. **Workbench UX & Error Handling Polish (`frontend/index.html`, `frontend/app.js`, `frontend/style.css`)**: Added live counts on risk filter tabs, path/field/kind search filter (`#change-search`), checklist select-all/reset (`#btn-toggle-all-migrations`), `media_type` display in mock header, active example pill reset on user edits, and skeleton clearing on network errors.
