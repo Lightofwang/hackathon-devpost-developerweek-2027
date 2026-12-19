@@ -34,6 +34,33 @@ BREAKING_WEIGHTS = {
     "variant_removed": 14,
 }
 
+_ALLOF_COPY_KEYS = (
+    "format",
+    "enum",
+    "const",
+    "pattern",
+    "minimum",
+    "maximum",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
+    "multipleOf",
+    "minLength",
+    "maxLength",
+    "minItems",
+    "maxItems",
+    "uniqueItems",
+    "additionalProperties",
+    "nullable",
+    "items",
+    "readOnly",
+    "writeOnly",
+    "deprecated",
+    "example",
+    "default",
+    "oneOf",
+    "anyOf",
+)
+
 
 class SpecParseError(Exception):
     """Structured parse/validation error with editor side and line/field location."""
@@ -362,11 +389,17 @@ def _merge_all_of(
         if "type" in sub_res and "type" not in merged:
             merged["type"] = sub_res["type"]
         if isinstance(sub_res.get("properties"), dict):
-            merged_props.update(sub_res["properties"])
+            for prop_k, prop_v in sub_res["properties"].items():
+                if isinstance(merged_props.get(prop_k), dict) and isinstance(prop_v, dict):
+                    combined = dict(merged_props[prop_k])
+                    combined.update(prop_v)
+                    merged_props[prop_k] = combined
+                else:
+                    merged_props[prop_k] = prop_v
         for req in sub_res.get("required", []) or []:
             if req not in merged_required:
                 merged_required.append(req)
-        for key in ("format", "enum", "minimum", "maximum", "minLength", "maxLength", "nullable", "items"):
+        for key in _ALLOF_COPY_KEYS:
             if key in sub_res and key not in merged:
                 merged[key] = sub_res[key]
 
@@ -527,6 +560,13 @@ def _build_migration(
                 "compat_strategy": "在 API 文档与 Release Notes 中高亮状态码调整，并在 SDK 中兼容新旧成功/错误码。",
                 "semver_bump": "minor",
             }
+        if kind == "deprecated_added":
+            return {
+                "title": f"规划弃用项迁移时间表{loc_label}",
+                "client_action": f"避免新代码继续依赖已标记 deprecated 的接口/字段{loc_label}，并规划调用方切换至推荐替代方案。",
+                "compat_strategy": "在响应头补充 Deprecation / Sunset 日期并跟踪存量调用方流量清零后再下线。",
+                "semver_bump": "minor",
+            }
         return {
             "title": f"复核潜在行为变更{loc_label}",
             "client_action": f"评估该变更对现有消费者边界条件的影响：{detail}",
@@ -615,6 +655,18 @@ def _compare_schemas(
 
     old_types, old_nullable = _normalize_types(old_s)
     new_types, new_nullable = _normalize_types(new_s)
+
+    # 0. Deprecation notice
+    if not old_s.get("deprecated") and new_s.get("deprecated") is True:
+        _add_change(
+            changes,
+            "warning",
+            path,
+            method,
+            "deprecated_added",
+            f"{location} 已标记为 deprecated。",
+            location,
+        )
 
     # 1. Type & narrowing checks
     if old_types and new_types and old_types != new_types:
@@ -726,10 +778,22 @@ def _compare_schemas(
         old_vars = old_s.get(poly_key)
         new_vars = new_s.get(poly_key)
         if isinstance(old_vars, list) and isinstance(new_vars, list):
-            old_sigs = [_variant_signature(v, old_root) for v in old_vars]
-            new_sigs = [_variant_signature(v, new_root) for v in new_vars]
-            removed_sigs = [s for s in old_sigs if s not in new_sigs]
-            added_sigs = [s for s in new_sigs if s not in old_sigs]
+            old_map: dict[str, Any] = {}
+            old_sigs: list[str] = []
+            for v in old_vars:
+                sig = _variant_signature(v, old_root)
+                old_sigs.append(sig)
+                old_map.setdefault(sig, v)
+
+            new_map: dict[str, Any] = {}
+            new_sigs: list[str] = []
+            for v in new_vars:
+                sig = _variant_signature(v, new_root)
+                new_sigs.append(sig)
+                new_map.setdefault(sig, v)
+
+            removed_sigs = [s for s in old_sigs if s not in new_map]
+            added_sigs = [s for s in new_sigs if s not in old_map]
             for sig in removed_sigs:
                 lvl = "breaking" if direction == "request" else "warning"
                 _add_change(
@@ -752,6 +816,21 @@ def _compare_schemas(
                     f"{location} {poly_key} 新增联合变体：{sig}。",
                     location,
                 )
+            for sig in old_sigs:
+                if sig in new_map:
+                    _compare_schemas(
+                        old_map[sig],
+                        new_map[sig],
+                        old_root,
+                        new_root,
+                        path,
+                        method,
+                        f"{location}.{poly_key}[{sig}]",
+                        direction,
+                        changes,
+                        depth + 1,
+                        visited,
+                    )
         elif isinstance(old_vars, list) and not isinstance(new_vars, list):
             _add_change(
                 changes,
@@ -821,7 +900,96 @@ def _compare_schemas(
             location,
         )
 
-    # 5. Numeric / string / array constraint checks in request direction
+    # 4b. JSON Schema `const` checks
+    if "const" in old_s or "const" in new_s:
+        if "const" not in old_s and "const" in new_s:
+            _add_change(
+                changes,
+                "breaking" if direction == "request" else "safe",
+                path,
+                method,
+                "constraint_narrowed" if direction == "request" else "const_added",
+                f"{location} 新增固定值约束 (const: {new_s['const']!r})。",
+                location,
+            )
+        elif "const" in old_s and "const" not in new_s:
+            if direction == "response":
+                _add_change(
+                    changes,
+                    "warning",
+                    path,
+                    method,
+                    "enum_value_removed",
+                    f"{location} 响应移除固定值约束 (原 const: {old_s['const']!r})。",
+                    location,
+                )
+            else:
+                _add_change(
+                    changes,
+                    "safe",
+                    path,
+                    method,
+                    "constraint_relaxed",
+                    f"{location} 请求放宽固定值约束 (原 const: {old_s['const']!r})。",
+                    location,
+                )
+        elif old_s["const"] != new_s["const"]:
+            _add_change(
+                changes,
+                "breaking",
+                path,
+                method,
+                "type_changed",
+                f"{location} 固定值 const 由 {old_s['const']!r} 变更为 {new_s['const']!r}。",
+                location,
+            )
+
+    # 5. Numeric / string / array / regex / additionalProperties constraint checks
+    old_pat = old_s.get("pattern")
+    new_pat = new_s.get("pattern")
+    if old_pat != new_pat:
+        if direction == "request":
+            if not old_pat and isinstance(new_pat, str):
+                _add_change(
+                    changes,
+                    "breaking",
+                    path,
+                    method,
+                    "constraint_narrowed",
+                    f"{location} 新增请求正则约束 (pattern: {new_pat})。",
+                    location,
+                )
+            elif isinstance(old_pat, str) and isinstance(new_pat, str):
+                _add_change(
+                    changes,
+                    "breaking",
+                    path,
+                    method,
+                    "constraint_narrowed",
+                    f"{location} 请求正则约束变更 (pattern: {old_pat} -> {new_pat})。",
+                    location,
+                )
+            elif isinstance(old_pat, str) and not new_pat:
+                _add_change(
+                    changes,
+                    "safe",
+                    path,
+                    method,
+                    "constraint_relaxed",
+                    f"{location} 请求移除正则约束 (pattern: {old_pat})。",
+                    location,
+                )
+        elif isinstance(old_pat, str) and not new_pat:
+            _add_change(
+                changes,
+                "warning",
+                path,
+                method,
+                "format_removed",
+                f"{location} 响应移除正则约束 (pattern: {old_pat})。",
+                location,
+            )
+
     if direction == "request":
         for key, op, label in (
             ("minLength", "gt", "最小长度收紧"),
@@ -854,6 +1022,105 @@ def _compare_schemas(
                         location,
                     )
 
+        for key, op, label in (
+            ("exclusiveMinimum", "gt", "开区间下界收紧"),
+            ("exclusiveMaximum", "lt", "开区间上界收紧"),
+        ):
+            old_v = old_s.get(key)
+            new_v = new_s.get(key)
+            if isinstance(new_v, bool):
+                if new_v is True and old_v is not True:
+                    _add_change(
+                        changes,
+                        "breaking",
+                        path,
+                        method,
+                        "constraint_narrowed",
+                        f"{location} 新增开区间边界约束 ({key}: true)。",
+                        location,
+                    )
+            elif isinstance(new_v, (int, float)):
+                if not isinstance(old_v, (int, float)) or isinstance(old_v, bool):
+                    _add_change(
+                        changes,
+                        "breaking",
+                        path,
+                        method,
+                        "constraint_narrowed",
+                        f"{location} 新增请求约束 ({key}: {new_v})。",
+                        location,
+                    )
+                else:
+                    tightened = (new_v > old_v) if op == "gt" else (new_v < old_v)
+                    if tightened:
+                        _add_change(
+                            changes,
+                            "breaking",
+                            path,
+                            method,
+                            "constraint_narrowed",
+                            f"{location} {label} ({key}: {old_v} -> {new_v})。",
+                            location,
+                        )
+
+        if not old_s.get("uniqueItems") and new_s.get("uniqueItems") is True:
+            _add_change(
+                changes,
+                "breaking",
+                path,
+                method,
+                "constraint_narrowed",
+                f"{location} 新增数组元素唯一性约束 (uniqueItems: true)。",
+                location,
+            )
+
+        old_mult = old_s.get("multipleOf")
+        new_mult = new_s.get("multipleOf")
+        if isinstance(new_mult, (int, float)) and not isinstance(new_mult, bool):
+            if not isinstance(old_mult, (int, float)) or isinstance(old_mult, bool):
+                _add_change(
+                    changes,
+                    "breaking",
+                    path,
+                    method,
+                    "constraint_narrowed",
+                    f"{location} 新增步长倍数约束 (multipleOf: {new_mult})。",
+                    location,
+                )
+            elif old_mult > 0 and new_mult > 0 and old_mult != new_mult:
+                ratio = new_mult / old_mult
+                if abs(ratio - round(ratio)) > 1e-9:
+                    _add_change(
+                        changes,
+                        "breaking",
+                        path,
+                        method,
+                        "constraint_narrowed",
+                        f"{location} 步长倍数约束收紧/不兼容 (multipleOf: {old_mult} -> {new_mult})。",
+                        location,
+                    )
+                elif ratio > 1:
+                    _add_change(
+                        changes,
+                        "breaking",
+                        path,
+                        method,
+                        "constraint_narrowed",
+                        f"{location} 步长倍数约束收紧 (multipleOf: {old_mult} -> {new_mult})。",
+                        location,
+                    )
+
+        if old_s.get("additionalProperties", True) is not False and new_s.get("additionalProperties") is False:
+            _add_change(
+                changes,
+                "breaking",
+                path,
+                method,
+                "constraint_narrowed",
+                f"{location} 请求对象禁止未声明额外字段 (additionalProperties: false)。",
+                location,
+            )
+
     # 6. Object properties comparison
     old_props = old_s.get("properties") if isinstance(old_s.get("properties"), dict) else {}
     new_props = new_s.get("properties") if isinstance(new_s.get("properties"), dict) else {}
@@ -864,8 +1131,9 @@ def _compare_schemas(
         for prop_name in sorted(set(old_props) | set(new_props)):
             prop_loc = f"{location}.{prop_name}"
             if prop_name not in old_props:
+                new_prop_s = _merge_all_of(new_props[prop_name] or {}, new_root, frozenset())
                 is_req = prop_name in new_req
-                if direction == "request" and is_req:
+                if direction == "request" and is_req and not new_prop_s.get("readOnly"):
                     _add_change(
                         changes,
                         "breaking",
@@ -886,8 +1154,11 @@ def _compare_schemas(
                         prop_loc,
                     )
             elif prop_name not in new_props:
+                old_prop_s = _merge_all_of(old_props[prop_name] or {}, old_root, frozenset())
                 was_req = prop_name in old_req
                 if direction == "response":
+                    if old_prop_s.get("writeOnly"):
+                        continue
                     kind = "required_field_removed" if was_req else "field_removed"
                     _add_change(
                         changes,
@@ -899,7 +1170,7 @@ def _compare_schemas(
                         prop_loc,
                     )
                 else:
-                    if was_req:
+                    if was_req and not old_prop_s.get("readOnly"):
                         _add_change(
                             changes,
                             "breaking",
@@ -909,7 +1180,7 @@ def _compare_schemas(
                             f"请求体删除原必填字段 {prop_loc}。",
                             prop_loc,
                         )
-                    else:
+                    elif not old_prop_s.get("readOnly"):
                         _add_change(
                             changes,
                             "warning",
@@ -920,10 +1191,12 @@ def _compare_schemas(
                             prop_loc,
                         )
             else:
+                old_prop_s = _merge_all_of(old_props[prop_name] or {}, old_root, frozenset())
+                new_prop_s = _merge_all_of(new_props[prop_name] or {}, new_root, frozenset())
                 was_req = prop_name in old_req
                 is_req = prop_name in new_req
                 if not was_req and is_req:
-                    if direction == "request":
+                    if direction == "request" and not new_prop_s.get("readOnly"):
                         _add_change(
                             changes,
                             "breaking",
@@ -933,7 +1206,7 @@ def _compare_schemas(
                             f"请求字段 {prop_loc} 由可选变为必填。",
                             prop_loc,
                         )
-                    else:
+                    elif direction == "response" and not new_prop_s.get("writeOnly"):
                         _add_change(
                             changes,
                             "safe",
@@ -944,7 +1217,7 @@ def _compare_schemas(
                             prop_loc,
                         )
                 elif was_req and not is_req:
-                    if direction == "response":
+                    if direction == "response" and not old_prop_s.get("writeOnly"):
                         _add_change(
                             changes,
                             "breaking",
@@ -954,7 +1227,7 @@ def _compare_schemas(
                             f"响应字段 {prop_loc} 由必填降级为可选（可能缺失）。",
                             prop_loc,
                         )
-                    else:
+                    elif direction == "request" and not old_prop_s.get("readOnly"):
                         _add_change(
                             changes,
                             "safe",
@@ -964,6 +1237,11 @@ def _compare_schemas(
                             f"请求字段 {prop_loc} 由必填放宽为可选。",
                             prop_loc,
                         )
+
+                if direction == "request" and old_prop_s.get("readOnly") and new_prop_s.get("readOnly"):
+                    continue
+                if direction == "response" and old_prop_s.get("writeOnly") and new_prop_s.get("writeOnly"):
+                    continue
 
                 _compare_schemas(
                     old_props[prop_name],
@@ -1009,6 +1287,18 @@ def _extract_parameters(
     return params
 
 
+def _param_schema(param: dict[str, Any]) -> Any:
+    """Extract parameter schema directly or via OpenAPI 3.x content media map."""
+    if "schema" in param:
+        return param.get("schema", {})
+    content = param.get("content")
+    if isinstance(content, dict) and content:
+        media = content.get("application/json") or next(iter(content.values()), None)
+        if isinstance(media, dict):
+            return media.get("schema", {})
+    return {}
+
+
 def _compare_operations(
     path: str,
     method: str,
@@ -1021,6 +1311,17 @@ def _compare_operations(
     changes: list[dict[str, Any]],
 ) -> None:
     """Compare parameters, requestBody, and responses for a single HTTP operation."""
+    if not old_op.get("deprecated") and new_op.get("deprecated") is True:
+        _add_change(
+            changes,
+            "warning",
+            path,
+            method,
+            "deprecated_added",
+            f"端点 {method} {path} 已标记为 deprecated。",
+            f"{method} {path}",
+        )
+
     # 1. Parameters
     old_params = _extract_parameters(old_path_item, old_op, old_root)
     new_params = _extract_parameters(new_path_item, new_op, new_root)
@@ -1085,9 +1386,19 @@ def _compare_operations(
                     f"{p_in} 参数 {p_name} 由必填放宽为可选。",
                     loc,
                 )
+            if not op.get("deprecated") and np.get("deprecated") is True:
+                _add_change(
+                    changes,
+                    "warning",
+                    path,
+                    method,
+                    "deprecated_added",
+                    f"{p_in} 参数 {p_name} 已标记为 deprecated。",
+                    loc,
+                )
             _compare_schemas(
-                op.get("schema", {}),
-                np.get("schema", {}),
+                _param_schema(op),
+                _param_schema(np),
                 old_root,
                 new_root,
                 path,
@@ -1413,8 +1724,8 @@ def compute_diff(
             )
             continue
 
-        old_item = old_paths[path] or {}
-        new_item = new_paths[path] or {}
+        old_item = resolve_ref(old_paths[path] or {}, old_doc)
+        new_item = resolve_ref(new_paths[path] or {}, new_doc)
         old_methods = {m for m in HTTP_METHODS if m in old_item}
         new_methods = {m for m in HTTP_METHODS if m in new_item}
 

@@ -7,7 +7,7 @@ from typing import Any
 from app.diff_engine import HTTP_METHODS, _merge_all_of, resolve_ref
 
 
-def _sample_string(prop_name: str, schema: dict[str, Any]) -> str:
+def _base_sample_string(prop_name: str, schema: dict[str, Any]) -> str:
     fmt = str(schema.get("format") or "").lower()
     name = prop_name.lower()
 
@@ -45,11 +45,17 @@ def _sample_string(prop_name: str, schema: dict[str, Any]) -> str:
         return "2027-02-11T09:30:00Z"
     if "description" in name or "message" in name:
         return "Sample payload generated from v2 OpenAPI schema"
+    return "sample_value"
 
+
+def _sample_string(prop_name: str, schema: dict[str, Any]) -> str:
+    base = _base_sample_string(prop_name, schema)
     min_len = int(schema.get("minLength") or 0)
-    base = "sample_value"
+    max_len = schema.get("maxLength")
     if min_len > len(base):
         base = (base + "_" * min_len)[:min_len]
+    if isinstance(max_len, int) and max_len >= 0 and len(base) > max_len:
+        base = base[:max_len]
     return base
 
 
@@ -57,6 +63,9 @@ def _sample_number(prop_name: str, schema: dict[str, Any], is_int: bool) -> int 
     name = prop_name.lower()
     minimum = schema.get("minimum")
     maximum = schema.get("maximum")
+    exc_min = schema.get("exclusiveMinimum")
+    exc_max = schema.get("exclusiveMaximum")
+    multiple_of = schema.get("multipleOf")
 
     if "amount" in name or "price" in name or "total" in name:
         val: float = 12900 if is_int else 129.95
@@ -69,10 +78,26 @@ def _sample_number(prop_name: str, schema: dict[str, Any], is_int: bool) -> int 
     else:
         val = 42 if is_int else 42.5
 
-    if isinstance(minimum, (int, float)) and val < minimum:
-        val = minimum + (1 if schema.get("exclusiveMinimum") else 0)
-    if isinstance(maximum, (int, float)) and val > maximum:
-        val = maximum - (1 if schema.get("exclusiveMaximum") else 0)
+    step = 1 if is_int else 0.1
+    if isinstance(exc_min, (int, float)) and not isinstance(exc_min, bool):
+        if val <= exc_min:
+            val = exc_min + step
+    elif isinstance(minimum, (int, float)) and (val < minimum or (exc_min is True and val <= minimum)):
+        val = minimum + (step if exc_min is True else 0)
+
+    if isinstance(exc_max, (int, float)) and not isinstance(exc_max, bool):
+        if val >= exc_max:
+            val = exc_max - step
+    elif isinstance(maximum, (int, float)) and (val > maximum or (exc_max is True and val >= maximum)):
+        val = maximum - (step if exc_max is True else 0)
+
+    if isinstance(multiple_of, (int, float)) and not isinstance(multiple_of, bool) and multiple_of > 0:
+        snapped = round(val / multiple_of) * multiple_of
+        if isinstance(minimum, (int, float)) and snapped < minimum:
+            snapped += multiple_of
+        if isinstance(maximum, (int, float)) and snapped > maximum:
+            snapped -= multiple_of
+        val = snapped
 
     return int(round(val)) if is_int else round(float(val), 2)
 
@@ -99,6 +124,8 @@ def generate_schema_sample(
 
     if "example" in schema:
         return schema["example"]
+    if "const" in schema:
+        return schema["const"]
     if "default" in schema:
         return schema["default"]
     if isinstance(schema.get("enum"), list) and schema["enum"]:
@@ -128,6 +155,9 @@ def generate_schema_sample(
             return {"key": "value"}
         result: dict[str, Any] = {}
         for k, sub in props.items():
+            resolved_sub = _merge_all_of(sub, root_doc, frozenset()) if isinstance(sub, dict) else {}
+            if resolved_sub.get("writeOnly") is True:
+                continue
             result[k] = generate_schema_sample(sub, root_doc, k, depth + 1, visited)
         return result
 
@@ -165,6 +195,20 @@ def _pick_success_response(responses: dict[str, Any], root_doc: dict[str, Any]) 
     return None
 
 
+def _pick_media_entry(content: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
+    """Prefer application/json, then any +json media type, else the first entry."""
+    if not isinstance(content, dict) or not content:
+        return "application/json", None
+    if isinstance(content.get("application/json"), dict):
+        return "application/json", content["application/json"]
+    for mt, val in content.items():
+        if "+json" in str(mt).lower() and isinstance(val, dict):
+            return str(mt), val
+    first_mt = next(iter(content))
+    val = content[first_mt]
+    return str(first_mt), val if isinstance(val, dict) else None
+
+
 def generate_mock_responses(new_doc: dict[str, Any]) -> dict[str, Any]:
     """Generate mock JSON responses for all endpoints in the new OpenAPI spec."""
     paths = new_doc.get("paths") or {}
@@ -174,7 +218,9 @@ def generate_mock_responses(new_doc: dict[str, Any]) -> dict[str, Any]:
     primary_sample: Any = {}
 
     for path in sorted(paths):
-        path_item = paths[path] or {}
+        path_item = resolve_ref(paths[path] or {}, new_doc)
+        if not isinstance(path_item, dict):
+            continue
         for method in HTTP_METHODS:
             if method not in path_item:
                 continue
@@ -184,7 +230,7 @@ def generate_mock_responses(new_doc: dict[str, Any]) -> dict[str, Any]:
                 continue
             status_code, resp_obj = picked
             content = resp_obj.get("content") or {}
-            media = content.get("application/json") or next(iter(content.values()), None)
+            media_type, media = _pick_media_entry(content)
             if isinstance(media, dict) and "schema" in media:
                 body = generate_schema_sample(media["schema"], new_doc, prop_name="root")
             elif isinstance(media, dict) and "example" in media:
@@ -199,7 +245,7 @@ def generate_mock_responses(new_doc: dict[str, Any]) -> dict[str, Any]:
                 body = {"status": "ok"} if status_code != "204" else None
 
             label = "SCHEMA" if is_standalone else f"{method.upper()} {path}"
-            endpoints[label] = {"status": status_code, "body": body}
+            endpoints[label] = {"status": status_code, "media_type": media_type, "body": body}
             if primary_key is None:
                 primary_key = label
                 primary_sample = body

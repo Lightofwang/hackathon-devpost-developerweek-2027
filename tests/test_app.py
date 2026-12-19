@@ -523,6 +523,228 @@ class TestExtendedSemanticRules(unittest.TestCase):
         mock = generate_mock_responses(new_doc)
         self.assertEqual(mock["sample"], {"job_id": "job_123", "queued": True})
 
+    def test_pattern_additional_properties_unique_items_and_multiple_of(self):
+        old_spec = _make_openapi(
+            {
+                "/coupons": {
+                    "post": {
+                        "requestBody": {
+                            "required": True,
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": {
+                                            "code": {"type": "string"},
+                                            "step": {"type": "number", "multipleOf": 0.5},
+                                            "tags": {"type": "array", "items": {"type": "string"}},
+                                            "limit": {"type": "integer", "exclusiveMinimum": 0},
+                                        },
+                                    }
+                                }
+                            },
+                        },
+                        "responses": {"200": {"description": "ok"}},
+                    }
+                }
+            }
+        )
+        new_spec = _make_openapi(
+            {
+                "/coupons": {
+                    "post": {
+                        "requestBody": {
+                            "required": True,
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "additionalProperties": False,
+                                        "properties": {
+                                            "code": {"type": "string", "pattern": "^[A-Z]{6}$"},
+                                            "step": {"type": "number", "multipleOf": 1.0},
+                                            "tags": {"type": "array", "uniqueItems": True, "items": {"type": "string"}},
+                                            "limit": {"type": "integer", "exclusiveMinimum": 5},
+                                        },
+                                    }
+                                }
+                            },
+                        },
+                        "responses": {"200": {"description": "ok"}},
+                    }
+                }
+            }
+        )
+        result, _ = compute_diff(old_spec, new_spec, fmt="json")
+        self.assertEqual(result["summary"]["breaking"], 5)
+        self.assertTrue(all(c["kind"] == "constraint_narrowed" for c in result["changes"]))
+
+    def test_readonly_writeonly_and_mock_respects_writeonly_const_maxlen(self):
+        old_spec = _make_openapi(
+            {
+                "/accounts": {
+                    "post": {
+                        "requestBody": {
+                            "required": True,
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/Account"}
+                                }
+                            },
+                        },
+                        "responses": {
+                            "200": {
+                                "description": "ok",
+                                "content": {
+                                    "application/json": {
+                                        "schema": {"$ref": "#/components/schemas/Account"}
+                                    }
+                                },
+                            }
+                        },
+                    }
+                }
+            },
+            schemas={
+                "Account": {
+                    "type": "object",
+                    "required": ["email", "password"],
+                    "properties": {
+                        "email": {"type": "string", "format": "email"},
+                        "password": {"type": "string", "writeOnly": True},
+                    },
+                }
+            },
+        )
+        new_spec = _make_openapi(
+            {
+                "/accounts": {
+                    "post": {
+                        "requestBody": {
+                            "required": True,
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/Account"}
+                                }
+                            },
+                        },
+                        "responses": {
+                            "200": {
+                                "description": "ok",
+                                "content": {
+                                    "application/json": {
+                                        "schema": {"$ref": "#/components/schemas/Account"}
+                                    }
+                                },
+                            }
+                        },
+                    }
+                }
+            },
+            schemas={
+                "Account": {
+                    "type": "object",
+                    "required": ["id", "email"],
+                    "properties": {
+                        "id": {"type": "string", "readOnly": True, "maxLength": 6},
+                        "email": {"type": "string", "format": "email"},
+                        "password": {"type": "string", "writeOnly": True},
+                        "kind": {"type": "string", "const": "standard"},
+                    },
+                }
+            },
+        )
+        result, new_doc = compute_diff(old_spec, new_spec, fmt="json")
+        # Adding readOnly required `id` is safe in request; removing `password` from required list
+        # only affects request (relaxed -> safe) while writeOnly shields response.
+        self.assertEqual(result["summary"]["breaking"], 0)
+        mock = generate_mock_responses(new_doc)
+        sample = mock["sample"]
+        self.assertNotIn("password", sample)
+        self.assertEqual(sample["kind"], "standard")
+        self.assertLessEqual(len(sample["id"]), 6)
+
+    def test_oneof_matched_variant_inner_change_and_deprecated_warning(self):
+        old_spec = _make_openapi(
+            {
+                "/charge": {
+                    "post": {
+                        "parameters": [
+                            {"name": "X-Trace", "in": "header", "required": False, "schema": {"type": "string"}}
+                        ],
+                        "requestBody": {
+                            "required": True,
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "oneOf": [
+                                            {"$ref": "#/components/schemas/Card"},
+                                            {"$ref": "#/components/schemas/Bank"},
+                                        ]
+                                    }
+                                }
+                            },
+                        },
+                        "responses": {"200": {"description": "ok"}},
+                    }
+                }
+            },
+            schemas={
+                "Card": {
+                    "type": "object",
+                    "required": ["pan"],
+                    "properties": {"pan": {"type": "string"}},
+                },
+                "Bank": {"type": "object", "properties": {"iban": {"type": "string"}}},
+            },
+        )
+        new_spec = _make_openapi(
+            {
+                "/charge": {
+                    "post": {
+                        "deprecated": True,
+                        "parameters": [
+                            {
+                                "name": "X-Trace",
+                                "in": "header",
+                                "required": False,
+                                "deprecated": True,
+                                "schema": {"type": "string"},
+                            }
+                        ],
+                        "requestBody": {
+                            "required": True,
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "oneOf": [
+                                            {"$ref": "#/components/schemas/Card"},
+                                            {"$ref": "#/components/schemas/Bank"},
+                                        ]
+                                    }
+                                }
+                            },
+                        },
+                        "responses": {"200": {"description": "ok"}},
+                    }
+                }
+            },
+            schemas={
+                "Card": {
+                    "type": "object",
+                    "required": ["pan", "cvv"],
+                    "properties": {"pan": {"type": "string"}, "cvv": {"type": "string"}},
+                },
+                "Bank": {"type": "object", "properties": {"iban": {"type": "string"}}},
+            },
+        )
+        result, _ = compute_diff(old_spec, new_spec, fmt="json")
+        self.assertEqual(result["summary"]["breaking"], 1)
+        self.assertEqual(result["summary"]["warning"], 2)
+        kinds = {(c["level"], c["kind"]) for c in result["changes"]}
+        self.assertIn(("breaking", "required_field_added"), kinds)
+        self.assertIn(("warning", "deprecated_added"), kinds)
+
 
 if __name__ == "__main__":
     unittest.main()
