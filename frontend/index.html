@@ -283,6 +283,10 @@
             <p class="result-sub">基于 v2 响应 Schema 自动合成示例</p>
           </div>
           <div class="mock-controls">
+            <div class="filter-tabs mock-mode-tabs" role="tablist" aria-label="Mock 视图切换">
+              <button class="filter-tab mock-mode-tab active" data-mock-mode="response" type="button" role="tab" aria-selected="true">响应</button>
+              <button class="filter-tab mock-mode-tab" data-mock-mode="request" type="button" role="tab" aria-selected="false" disabled>请求</button>
+            </div>
             <select id="mock-endpoint-select" class="select-input select-compact mono" aria-label="选择 Mock 端点" disabled>
               <option value="">-- 无端点 --</option>
             </select>

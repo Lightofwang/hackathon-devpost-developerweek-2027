@@ -5,6 +5,7 @@
     examples: [],
     activeExampleId: null,
     activeFilter: "all",
+    mockMode: "response",
     searchQuery: "",
     diffData: null,
     checkedMigrations: new Set(),
@@ -43,6 +44,7 @@
     btnToggleAllMigrations: document.getElementById("btn-toggle-all-migrations"),
     changeSearch: document.getElementById("change-search"),
     mockEndpointSelect: document.getElementById("mock-endpoint-select"),
+    mockModeTabs: Array.from(document.querySelectorAll(".mock-mode-tab")),
     mockContainer: document.getElementById("mock-container"),
     btnCopyMock: document.getElementById("btn-copy-mock"),
     btnExportMd: document.getElementById("btn-export-md"),
@@ -148,6 +150,14 @@
     els.mockEndpointSelect.innerHTML = `<option value="">-- 无端点 --</option>`;
     els.mockEndpointSelect.disabled = true;
     els.btnCopyMock.disabled = true;
+    state.mockMode = "response";
+    els.mockModeTabs.forEach((tab) => {
+      const mode = tab.getAttribute("data-mock-mode");
+      const active = mode === "response";
+      tab.classList.toggle("active", active);
+      tab.setAttribute("aria-selected", String(active));
+      if (mode === "request") tab.disabled = true;
+    });
     els.checklistDone.textContent = "0";
     els.checklistTotal.textContent = "0";
     if (els.btnToggleAllMigrations) {
@@ -371,18 +381,55 @@
     drawSelectedMock();
   }
 
+  function syncMockModeTabs(entry) {
+    const hasReq = Boolean(entry && entry.request_sample !== undefined);
+    if (!hasReq && state.mockMode === "request") {
+      state.mockMode = "response";
+    }
+    els.mockModeTabs.forEach((tab) => {
+      const mode = tab.getAttribute("data-mock-mode");
+      if (mode === "request") {
+        tab.disabled = !hasReq;
+      }
+      const isActive = mode === state.mockMode;
+      tab.classList.toggle("active", isActive);
+      tab.setAttribute("aria-selected", String(isActive));
+    });
+  }
+
   function drawSelectedMock() {
     if (!state.diffData || !state.diffData.mock) return;
     const ep = els.mockEndpointSelect.value;
     const entry = (state.diffData.mock.endpoints || {})[ep];
     if (!entry) return;
-    const prettyJson = JSON.stringify(entry.body, null, 2);
-    const mediaType = entry.media_type || "application/json";
+    syncMockModeTabs(entry);
+
+    const isReq = state.mockMode === "request" && entry.request_sample !== undefined;
+    const payload = isReq ? entry.request_sample : entry.body;
+    const prettyJson = JSON.stringify(payload, null, 2);
+    const mediaType = isReq
+      ? entry.request_media_type || "application/json"
+      : entry.media_type || "application/json";
+    const metaRight = isReq
+      ? `REQUEST · ${mediaType}`
+      : `HTTP ${entry.status} · ${mediaType}`;
+
+    let headersHtml = "";
+    if (!isReq && entry.headers && Object.keys(entry.headers).length > 0) {
+      headersHtml = `
+        <div class="mock-headers-bar mono">
+          <span class="mock-headers-label">Headers:</span>
+          <span>${escapeHtml(JSON.stringify(entry.headers))}</span>
+        </div>
+      `;
+    }
+
     els.mockContainer.innerHTML = `
       <div class="mock-meta-bar mono">
         <span>${escapeHtml(ep)}</span>
-        <span>HTTP ${escapeHtml(entry.status)} · ${escapeHtml(mediaType)}</span>
+        <span>${escapeHtml(metaRight)}</span>
       </div>
+      ${headersHtml}
       <pre class="mock-pre mono" id="mock-json-pre">${escapeHtml(prettyJson)}</pre>
     `;
   }
@@ -464,6 +511,21 @@
     if (!d.changes.length) {
       lines.push(`未检测到契约差异。`);
     } else {
+      const byEp = new Map();
+      d.changes.forEach((ch) => {
+        const key = `${ch.method} ${ch.path}`;
+        if (!byEp.has(key)) byEp.set(key, { breaking: 0, warning: 0, safe: 0 });
+        const stats = byEp.get(key);
+        stats[ch.level] = (stats[ch.level] || 0) + 1;
+      });
+      lines.push(
+        `| 端点 / 范围 | Breaking | Warning | Safe |`,
+        `| :--- | :---: | :---: | :---: |`
+      );
+      byEp.forEach((stats, ep) => {
+        lines.push(`| \`${ep}\` | ${stats.breaking} | ${stats.warning} | ${stats.safe} |`);
+      });
+      lines.push(``);
       d.changes.forEach((ch) => {
         lines.push(`- **[${ch.level.toUpperCase()}]** \`${ch.method} ${ch.path}\` (${ch.kind}) — ${ch.detail}`);
       });
@@ -701,11 +763,23 @@
 
   els.mockEndpointSelect.addEventListener("change", drawSelectedMock);
 
+  els.mockModeTabs.forEach((tab) => {
+    tab.addEventListener("click", () => {
+      if (tab.disabled) return;
+      state.mockMode = tab.getAttribute("data-mock-mode") || "response";
+      drawSelectedMock();
+    });
+  });
+
   els.btnCopyMock.addEventListener("click", () => {
     const ep = els.mockEndpointSelect.value;
     const entry = state.diffData && state.diffData.mock && state.diffData.mock.endpoints[ep];
     if (!entry) return;
-    copyWithFeedback(els.btnCopyMock, JSON.stringify(entry.body, null, 2), "复制 JSON");
+    const payload =
+      state.mockMode === "request" && entry.request_sample !== undefined
+        ? entry.request_sample
+        : entry.body;
+    copyWithFeedback(els.btnCopyMock, JSON.stringify(payload, null, 2), "复制 JSON");
   });
 
   els.btnExportMd.addEventListener("click", () => {
