@@ -8,8 +8,8 @@ ContractDiff runs **100% locally with zero paid APIs, zero external services, an
    ```bash
    python3 experiment.py
    ```
-   This compares ContractDiff's semantic engine against two baselines (`Naive Dict + Text Diff` and a stronger `Canonical AST Structural Diff`) on 18 labeled OpenAPI 3.x / JSON Schema v1→v2 pairs and prints exact breaking P/R/F1, warning F1, false-alarm rate, direction-aware accuracy, SemVer accuracy, latency, and known limitations.
-2. Run the unit & API integration suite (17 tests):
+   This compares ContractDiff's semantic engine against two baselines (`Naive Dict + Text Diff` and a stronger `Canonical AST Structural Diff`) on 26 labeled OpenAPI 3.x / JSON Schema v1→v2 pairs and prints exact breaking P/R/F1, kind-match F1, warning F1, false-alarm rate, direction-aware accuracy, SemVer accuracy, exact-case match rate, avg/P95 latency, and known limitations.
+2. Run the unit & API integration suite (21 tests):
    ```bash
    python3 -m unittest discover -s tests -p "test_*.py" -v
    ```

@@ -1,7 +1,7 @@
 # Spec Coverage Audit (`COVERAGE.md`)
 
 Audited against `/home/ubuntu/HackathonHub/site/data/specs/devpost-developerweek-2027/spec.md` (and local `SPEC.md`).
-All partial gaps uncovered during the initial audit and subsequent improvement round have been verified and covered by unit tests in `tests/test_app.py` (17/17 passing). **Final incomplete items: 0 partial, 0 missing.**
+All partial gaps uncovered during the initial audit and subsequent improvement rounds have been verified and covered by unit tests in `tests/test_app.py` (21/21 passing). **Final incomplete items: 0 partial, 0 missing.**
 
 ## 1. Feature, API & UI Coverage Matrix
 
@@ -44,3 +44,22 @@ During the strict audit, five partial gaps were identified and fixed before fina
 1. **Richer OpenAPI 3.x / JSON Schema constraints (`app/diff_engine.py`, `tests/test_app.py`)**: Added detection for regex `pattern`, `additionalProperties: false`, `uniqueItems: true`, `multipleOf`, `exclusiveMinimum`/`exclusiveMaximum` (boolean & numeric), `const`, and `deprecated: true` on operations/parameters/properties (`test_pattern_additional_properties_unique_items_and_multiple_of`, `test_oneof_matched_variant_inner_change_and_deprecated_warning`).
 2. **Directionality & Polymorphic Variant Deepening (`app/diff_engine.py`, `app/mock_gen.py`)**: Added `readOnly`/`writeOnly` direction shielding on shared schemas, recursive inner-schema diffing across matched `oneOf`/`anyOf` variants, deep property merging in `_merge_all_of`, and `writeOnly` filtering + `const`/`maxLength`/`multipleOf` awareness in `generate_schema_sample` (`test_readonly_writeonly_and_mock_respects_writeonly_const_maxlen`).
 3. **Workbench UX & Error Handling Polish (`frontend/index.html`, `frontend/app.js`, `frontend/style.css`)**: Added live counts on risk filter tabs, path/field/kind search filter (`#change-search`), checklist select-all/reset (`#btn-toggle-all-migrations`), `media_type` display in mock header, active example pill reset on user edits, and skeleton clearing on network errors.
+
+## 4. Improvement Round Record — 2026-12-22
+
+### Features Added / Expanded
+1. **Path Template Matching & Parameter Rename Pairing (`app/diff_engine.py`)**: Normalized unique 1-to-1 `{param}` path templates (`/orders/{orderId}` → `/orders/{order_id}`) emit `path_param_renamed` (`breaking`) and pair positional path parameters so inner operation/response changes are still analyzed instead of being dropped behind `path_removed` + `path_added`.
+2. **OpenAPI Security & Response Header Diffing (`app/diff_engine.py`)**: Added `_compare_security` (operation-level overrides + top-level `security` inheritance, OR-of-AND auth branches, OAuth scope narrowing, and safe alternative auth additions) and `_compare_response_headers` (case-insensitive header removal/addition/requiredness/schema diffs).
+3. **Structural `oneOf`/`anyOf` `$ref` Rename Equivalence & Schema Bounds (`app/diff_engine.py`)**: Added `_structural_variant_signature` to pair renamed `$ref` union variants without false breaking alarms; added `minProperties`/`maxProperties` request tightening and response upper-bound widening (`constraint_widened` warning).
+4. **Mock Request/Header Synthesis & Workbench UI (`app/mock_gen.py`, `frontend/index.html`, `frontend/app.js`, `frontend/style.css`)**: `generate_mock_responses` now synthesizes `headers`, `request_sample` (omitting `readOnly`), `additionalProperties` typed entries, and distinct `uniqueItems` elements; UI adds a Response/Request mock tab switcher, response headers strip, and endpoint-summary table in PR Markdown exports. Covered by 4 new unit tests in `tests/test_app.py` (17 → 21 tests, 21/21 passing).
+
+### Controlled Experiment Changes (`experiment.py`)
+- **Dataset & Metric Expansion**: Expanded benchmark from **18 → 26** labeled OpenAPI 3.x / JSON Schema v1→v2 pairs (+8 cases covering security/scope changes, path template renaming, `oneOf` `$ref` rename equivalence, response headers, response constraint widening, `minProperties`/`maxProperties`, and a second limitation probe), and added **Exact-Case Match**, **Breaking Kind-Match F1** (for ContractDiff), and **P95 Latency (ms)**.
+- **Before (2026-12-19, 18 pairs) → After (2026-12-22, 26 pairs)**:
+  - **Baseline-1 (Naive+Text)**: Breaking P/R/F1 `56.5%/65.0%/60.5%` → `56.2%/64.3%/60.0%`; Warning F1 `0.0%` → `0.0%`; False-Alarm `100.0% (7/7)` → `90.0% (9/10)`; Dir-Aware `16.7% (1/6)` → `11.1% (1/9)`; SemVer `44.4% (8/18)` → `50.0% (13/26)`; Exact-Case `26.9% (7/26)`; Avg/P95 Latency `3.461 / 8.648 ms`.
+  - **Baseline-2 (Canonical AST)**: Breaking P/R/F1 `66.7%/100.0%/80.0%` → `63.2%/85.7%/72.7%`; Warning F1 `80.0%` → `72.7%`; False-Alarm `85.7% (6/7)` → `80.0% (8/10)`; Dir-Aware `33.3% (2/6)` → `22.2% (2/9)`; SemVer `66.7% (12/18)` → `57.7% (15/26)`; Exact-Case `46.2% (12/26)`; Avg/P95 Latency `3.254 / 7.280 ms`.
+  - **ContractDiff (Semantic)**: Breaking P/R/F1 `100.0%/95.0%/97.4%` → `100.0%/92.9%/96.3%` (**Kind-Match F1: `96.3%`**); Warning F1 `100.0%` → `100.0%`; False-Alarm `0.0% (0/7)` → `0.0% (0/10)`; Dir-Aware `100.0% (6/6)` → `100.0% (9/9)`; SemVer `94.4% (17/18)` → `92.3% (24/26)`; Exact-Case `92.3% (24/26)`; Avg/P95 Latency `1.022 ms` → `0.763 / 7.256 ms`.
+
+### Failures & Costs Disclosed
+- **Known Failures (2/28 breaking changes missed)**: (1) `external_file_ref_limitation` (`$ref: ./common/address_v2.yaml#/Address`) because external filesystem/HTTP `$ref` resolution is intentionally disabled for offline safety; (2) `conditional_if_then_else_limitation` (`if`/`then`/`else` JSON Schema subschemas) because conditional schema evaluation is not yet implemented.
+- **API & Compute Cost**: **$0.00** external API cost (100% local CPU execution).
