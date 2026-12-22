@@ -63,3 +63,28 @@ During the strict audit, five partial gaps were identified and fixed before fina
 ### Failures & Costs Disclosed
 - **Known Failures (2/28 breaking changes missed)**: (1) `external_file_ref_limitation` (`$ref: ./common/address_v2.yaml#/Address`) because external filesystem/HTTP `$ref` resolution is intentionally disabled for offline safety; (2) `conditional_if_then_else_limitation` (`if`/`then`/`else` JSON Schema subschemas) because conditional schema evaluation is not yet implemented.
 - **API & Compute Cost**: **$0.00** external API cost (100% local CPU execution).
+
+## 5. Design Rewrite Record — 2026-12-22
+
+Following owner review of the previous dense single-page dark screenshot (`docs/screenshot-home.png`), the frontend was rewritten using the `design-taste-frontend` guidelines without modifying backend APIs, diff logic, mock generation, or test assertions.
+
+### Architecture & View Split
+- **Commit 1 (`f4b181e`) — Multi-View Restructure**: Split the single crammed page into a persistent minimal top navigation shell (`#overview`, `#workspace`, `#results`, `#results/changes`, `#results/migration`, `#results/mock`) with three single-job views:
+  1. **Overview (`#view-overview`)**: Leads with a concrete engineer + release-moment narrative (`林致远`, Thursday 17:40 before merging `Checkout Orders API v2.0.0`), an elevated focal **Risk Verdict Sheet** (`88/100`, SemVer `MAJOR`, risk meter, clickable severity counts, and top 3 critical changes), a hairline scenario switcher for all 3 built-in examples, and a quiet benchmark proof strip below the fold (`96.3%` Breaking F1, `0.0%` false-alarm rate, `$0.00` API cost).
+  2. **Workspace (`#view-workspace`)**: Dedicated dual-editor canvas with horizontal `开始对比` + `Ctrl+Enter` action, example pills, format selector, v1/v2 swap, file uploads, inline parse-error line highlighting, and dirty/status footer.
+  3. **Results (`#view-results`)**: Verdict summary bar with Markdown/PR/JSON exports, plus three full-width single-focus sub-tabs (`语义变更清单`, `迁移检查表`, `Mock 示例`).
+- **Icons & Anti-Emoji Audit**: Verified zero emojis in `frontend/index.html`, `frontend/app.js`, and `frontend/style.css`; all UI icons use inline SVGs with one consistent stroke style (`viewBox="0 0 24 24"`, `fill="none"`, `stroke="currentColor"`, `stroke-width="1.75"`, round caps/joins).
+- **Bug Fixed During Rewrite**: Fixed a selector collision where `.mock-mode-tab` previously shared `.filter-tab`, causing `updateFilterTabLabels()` to overwrite the Mock response/request toggle labels with `全部 (8)`. Scoped change filters to `.change-filter-tab` and mock toggles to `.mock-mode-tab`.
+
+### Visual Polish & Headless Screenshot Verification
+- **Light Editorial Design System (`frontend/style.css`)**: Cool slate neutral palette (`#f6f7f9` canvas, `#ffffff` elevated sheet, `#121721` off-black ink), single calibrated steel-blue accent (`#1b5f8c`, zero purple/neon), semantic severities (`#b42318` / `#94550f` / `#146a44`), and dark-slate code wells (`#141923`) reserved exclusively for contract editors and Mock JSON output. Typography scaled to `16px` body, `14px` code/controls, and `12px` minimum label size with `Outfit` + `JetBrains Mono` and system CJK fallbacks.
+- **Headless Chromium Verification (`1280x900` & `390x844`)**: Captured and visually inspected `#overview`, `#workspace`, `#results/changes`, `#results/migration`, `#results/mock`, and mobile `#overview`. Fixes applied after inspecting the screenshots:
+  - Eliminated a stray vertical scrollbar stub next to the Results sub-nav tabs (replaced `overflow-x: auto` + negative margin with `inset` bottom shadow indicator on desktop).
+  - Kept `#overview` Risk Verdict Sheet completely unclipped above the `900px` fold, aligned the risk pill on the header row, placed `Checkout Orders API · v1.4.0 → v2.0.0` cleanly on one line, pushed `.proof-strip` below the fold (`margin-top: 96px`), and stripped redundant `YAML · ` / `JSON · ` prefixes from scenario subtitles.
+  - Prevented initial `0%`/partial paint on the risk meter by enabling CSS transitions only after first hydration (`meter-animated`).
+  - Added dark custom scrollbars inside code editors and Mock JSON viewer, removed uppercase transform on `#results-spec-title`, tuned `.workspace-shell` height so both full editors and footer fit inside `1280x900`, and balanced the mobile headline to eliminate orphan characters.
+  - Updated `docs/screenshot-home.png` with the final `1280x900` `#overview` capture.
+
+### Verification
+- Full test suite passed (`python3 -m unittest discover -s tests -p "test_*.py" -v`: 21/21 OK).
+- Backend files (`main.py`, `app/`, `tests/`, `experiment.py`) remain untouched.
