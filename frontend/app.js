@@ -1,7 +1,12 @@
 (() => {
   "use strict";
 
+  const VALID_VIEWS = new Set(["overview", "workspace", "results"]);
+  const VALID_RESULT_TABS = new Set(["changes", "migration", "mock"]);
+
   const state = {
+    activeView: "overview",
+    activeResultTab: "changes",
     examples: [],
     activeExampleId: null,
     activeFilter: "all",
@@ -10,9 +15,36 @@
     diffData: null,
     checkedMigrations: new Set(),
     isRunning: false,
+    isDirty: false,
   };
 
   const els = {
+    // Navigation & shell
+    views: Array.from(document.querySelectorAll(".view[data-view]")),
+    navTabs: Array.from(document.querySelectorAll(".nav-tab[data-nav-view]")),
+    navResultsBadge: document.getElementById("nav-results-badge"),
+    headerVerdictChip: document.getElementById("header-verdict-chip"),
+    headerVerdictText: document.getElementById("header-verdict-text"),
+    headerVerdictScore: document.getElementById("header-verdict-score"),
+    headerCtaLink: document.getElementById("header-cta-link"),
+
+    // Overview
+    overviewExamplesList: document.getElementById("overview-examples-list"),
+    overviewVerdictCard: document.getElementById("overview-verdict-card"),
+    overviewSpecTitle: document.getElementById("overview-spec-title"),
+    overviewSpecMeta: document.getElementById("overview-spec-meta"),
+    overviewRiskBadge: document.getElementById("overview-risk-badge"),
+    overviewRiskLabel: document.getElementById("overview-risk-label"),
+    overviewRiskScore: document.getElementById("overview-risk-score"),
+    overviewSemver: document.getElementById("overview-semver"),
+    overviewRiskMeterFill: document.getElementById("overview-risk-meter-fill"),
+    overviewVerdictSummary: document.getElementById("overview-verdict-summary"),
+    overviewCountBreaking: document.getElementById("overview-count-breaking"),
+    overviewCountWarning: document.getElementById("overview-count-warning"),
+    overviewCountSafe: document.getElementById("overview-count-safe"),
+    overviewTopChanges: document.getElementById("overview-top-changes"),
+
+    // Workspace
     examplesList: document.getElementById("examples-list"),
     formatSelect: document.getElementById("format-select"),
     btnSwap: document.getElementById("btn-swap"),
@@ -31,26 +63,47 @@
     errorTitle: document.getElementById("error-title"),
     errorDetail: document.getElementById("error-detail"),
     btnDismissError: document.getElementById("btn-dismiss-error"),
+    workspaceStatus: document.getElementById("workspace-status"),
+    workspaceGotoResults: document.getElementById("workspace-goto-results"),
+
+    // Results header & subnav
+    resultsSpecTitle: document.getElementById("results-spec-title"),
+    resultsCopyAlert: document.getElementById("results-copy-alert"),
     riskBadge: document.getElementById("risk-badge"),
     riskScore: document.getElementById("risk-score"),
     countBreaking: document.getElementById("count-breaking"),
     countWarning: document.getElementById("count-warning"),
     countSafe: document.getElementById("count-safe"),
     semverBadge: document.getElementById("semver-badge"),
+    btnExportMd: document.getElementById("btn-export-md"),
+    btnCopyMd: document.getElementById("btn-copy-md"),
+    btnExportJson: document.getElementById("btn-export-json"),
+    resultSubnavTabs: Array.from(document.querySelectorAll(".subnav-tab[data-result-tab]")),
+    resultPanels: {
+      changes: document.getElementById("panel-changes"),
+      migration: document.getElementById("panel-migration"),
+      mock: document.getElementById("panel-mock"),
+    },
+    tabCountChanges: document.getElementById("tab-count-changes"),
+    tabCountMigration: document.getElementById("tab-count-migration"),
+    tabCountMock: document.getElementById("tab-count-mock"),
+
+    // Results panels
     changesContainer: document.getElementById("changes-container"),
+    changeFilterTabs: Array.from(document.querySelectorAll(".change-filter-tab")),
+    changeSearch: document.getElementById("change-search"),
+    nextMigrationLabel: document.getElementById("next-migration-label"),
+
     migrationContainer: document.getElementById("migration-container"),
     checklistDone: document.getElementById("checklist-done"),
     checklistTotal: document.getElementById("checklist-total"),
+    checklistProgressFill: document.getElementById("checklist-progress-fill"),
     btnToggleAllMigrations: document.getElementById("btn-toggle-all-migrations"),
-    changeSearch: document.getElementById("change-search"),
+
     mockEndpointSelect: document.getElementById("mock-endpoint-select"),
     mockModeTabs: Array.from(document.querySelectorAll(".mock-mode-tab")),
     mockContainer: document.getElementById("mock-container"),
     btnCopyMock: document.getElementById("btn-copy-mock"),
-    btnExportMd: document.getElementById("btn-export-md"),
-    btnCopyMd: document.getElementById("btn-copy-md"),
-    btnExportJson: document.getElementById("btn-export-json"),
-    filterTabs: Array.from(document.querySelectorAll(".filter-tab")),
   };
 
   function escapeHtml(str) {
@@ -62,23 +115,165 @@
       .replace(/'/g, "&#39;");
   }
 
+  function parseRouteFromHash() {
+    const raw = (window.location.hash || "").replace(/^#/, "").trim().toLowerCase();
+    if (!raw) return { view: "overview", resultTab: state.activeResultTab };
+    const [viewPart, subPart] = raw.split("/");
+    const view = VALID_VIEWS.has(viewPart) ? viewPart : "overview";
+    const resultTab =
+      view === "results" && VALID_RESULT_TABS.has(subPart)
+        ? subPart
+        : state.activeResultTab;
+    return { view, resultTab };
+  }
+
+  function updateHeaderCta() {
+    const link = els.headerCtaLink;
+    if (!link) return;
+    const span = link.querySelector("span");
+    if (state.activeView === "workspace") {
+      link.setAttribute("href", "#results");
+      link.setAttribute("data-goto-view", "results");
+      if (span) span.textContent = "查看结果";
+    } else {
+      link.setAttribute("href", "#workspace");
+      link.setAttribute("data-goto-view", "workspace");
+      if (span) span.textContent = "编辑契约";
+    }
+  }
+
+  function applyResultTab(tabName) {
+    const nextTab = VALID_RESULT_TABS.has(tabName) ? tabName : "changes";
+    state.activeResultTab = nextTab;
+
+    els.resultSubnavTabs.forEach((btn) => {
+      const isActive = btn.getAttribute("data-result-tab") === nextTab;
+      btn.classList.toggle("active", isActive);
+      btn.setAttribute("aria-selected", String(isActive));
+    });
+
+    Object.entries(els.resultPanels).forEach(([key, panel]) => {
+      if (!panel) return;
+      const isActive = key === nextTab;
+      panel.classList.toggle("active", isActive);
+      panel.hidden = !isActive;
+    });
+  }
+
+  function navigateTo(viewName, options = {}) {
+    const view = VALID_VIEWS.has(viewName) ? viewName : "overview";
+    const resultTab = options.resultTab || state.activeResultTab;
+    const updateHash = options.updateHash !== false;
+    state.activeView = view;
+
+    els.views.forEach((sec) => {
+      const isActive = sec.getAttribute("data-view") === view;
+      sec.classList.toggle("active", isActive);
+      sec.hidden = !isActive;
+    });
+
+    els.navTabs.forEach((tab) => {
+      const isActive = tab.getAttribute("data-nav-view") === view;
+      tab.classList.toggle("active", isActive);
+      if (isActive) {
+        tab.setAttribute("aria-current", "page");
+      } else {
+        tab.removeAttribute("aria-current");
+      }
+    });
+
+    if (view === "results") {
+      applyResultTab(resultTab);
+    }
+
+    updateHeaderCta();
+
+    if (updateHash) {
+      const targetHash =
+        view === "results" && resultTab !== "changes"
+          ? `#results/${resultTab}`
+          : `#${view}`;
+      if (window.location.hash !== targetHash) {
+        window.location.hash = targetHash;
+      }
+    }
+
+    if (options.scrollTop !== false) {
+      window.scrollTo({ top: 0, behavior: "auto" });
+    }
+  }
+
   function updateLineCount(textarea, labelEl) {
     const text = textarea.value;
     const count = text ? text.split(/\r?\n/).length : 0;
     labelEl.textContent = `${count} 行`;
   }
 
+  function extractSpecInfo(text) {
+    if (!text) return { title: "", version: "" };
+    const titleMatch = text.match(/["']?title["']?\s*:\s*["']?([^"'\n,}]+)["']?/);
+    const versionMatch = text.match(/["']?version["']?\s*:\s*["']?([^"'\n,}]+)["']?/);
+    return {
+      title: titleMatch ? titleMatch[1].trim() : "",
+      version: versionMatch ? versionMatch[1].trim() : "",
+    };
+  }
+
+  function getActiveSpecLabels() {
+    const activeEx = state.examples.find((ex) => ex.id === state.activeExampleId);
+    const oldInfo = extractSpecInfo(els.editorOld.value);
+    const newInfo = extractSpecInfo(els.editorNew.value);
+    const title = activeEx
+      ? activeEx.title
+      : newInfo.title || oldInfo.title || "自定义契约对比";
+    const meta =
+      oldInfo.version && newInfo.version
+        ? `${oldInfo.title || title} · v${oldInfo.version} → v${newInfo.version}`
+        : activeEx
+          ? activeEx.subtitle || String(activeEx.format || "auto").toUpperCase()
+          : `${els.formatSelect.value.toUpperCase()} 自定义输入`;
+    return { title, meta };
+  }
+
   function clearActiveExamplePill() {
     state.activeExampleId = null;
+    state.isDirty = true;
     els.examplesList.querySelectorAll(".example-pill").forEach((btn) => {
       btn.classList.remove("active");
     });
+    els.overviewExamplesList.querySelectorAll(".scenario-item").forEach((btn) => {
+      btn.classList.remove("active");
+    });
+    updateWorkspaceStatus();
+  }
+
+  function updateWorkspaceStatus() {
+    if (!els.workspaceStatus) return;
+    if (state.isRunning) {
+      els.workspaceStatus.textContent = "正在本地解析并对比两版契约...";
+      return;
+    }
+    if (state.isDirty) {
+      els.workspaceStatus.textContent = "文档已修改，点击「开始对比」或按 Ctrl+Enter 更新审查结果。";
+      return;
+    }
+    if (state.diffData) {
+      const score = state.diffData.risk_score;
+      const semver = String(state.diffData.recommended_semver || "none").toUpperCase();
+      els.workspaceStatus.textContent = `最近对比已完成 · 风险评分 ${score}/100 · 建议 SemVer ${semver}`;
+      return;
+    }
+    els.workspaceStatus.textContent = "准备就绪 · 点击「开始对比」生成语义差异、迁移清单与 Mock 示例。";
   }
 
   function clearError() {
     els.errorBanner.classList.add("hidden");
     els.paneOld.classList.remove("has-error");
     els.paneNew.classList.remove("has-error");
+    if (els.resultsCopyAlert) {
+      els.resultsCopyAlert.classList.add("hidden");
+      els.resultsCopyAlert.textContent = "";
+    }
   }
 
   function focusEditorLine(textarea, lineNum) {
@@ -93,7 +288,7 @@
     textarea.setSelectionRange(offset, offset + lineLen);
   }
 
-  function showError(errPayload) {
+  function showError(errPayload, opts = {}) {
     const side = (errPayload.side || "").toLowerCase();
     const line = errPayload.line;
     const col = errPayload.column;
@@ -105,19 +300,30 @@
     if (col) locParts.push(`第 ${col} 列`);
     if (field) locParts.push(`字段: ${field}`);
 
-    els.errorTitle.textContent = locParts.length
+    const title = locParts.length
       ? `契约解析失败 (${locParts.join(" · ")})`
       : "契约解析失败";
-    els.errorDetail.textContent = errPayload.error || "未知解析错误，请检查输入语法。";
+    const detail = errPayload.error || "未知解析错误，请检查输入语法。";
+
+    if (opts.inlineInResults && els.resultsCopyAlert) {
+      els.resultsCopyAlert.textContent = `${title}: ${detail}`;
+      els.resultsCopyAlert.classList.remove("hidden");
+      return;
+    }
+
+    els.errorTitle.textContent = title;
+    els.errorDetail.textContent = detail;
     els.errorBanner.classList.remove("hidden");
 
     els.paneOld.classList.toggle("has-error", side === "old");
     els.paneNew.classList.toggle("has-error", side === "new");
 
-    if (side === "old" && line) {
-      focusEditorLine(els.editorOld, line);
-    } else if (side === "new" && line) {
-      focusEditorLine(els.editorNew, line);
+    if (opts.focus && state.activeView === "workspace") {
+      if (side === "old" && line) {
+        focusEditorLine(els.editorOld, line);
+      } else if (side === "new" && line) {
+        focusEditorLine(els.editorNew, line);
+      }
     }
   }
 
@@ -132,6 +338,25 @@
     els.changesContainer.innerHTML = skeletonHtml;
     els.migrationContainer.innerHTML = skeletonHtml;
     els.mockContainer.innerHTML = skeletonHtml;
+    els.overviewTopChanges.innerHTML = `
+      <div class="skeleton-row skeleton-compact"></div>
+      <div class="skeleton-row skeleton-compact"></div>
+    `;
+  }
+
+  function setRiskPillClass(el, level) {
+    el.classList.remove("risk-idle", "risk-low", "risk-medium", "risk-high");
+    if (level === "high") el.classList.add("risk-high");
+    else if (level === "medium") el.classList.add("risk-medium");
+    else if (level === "low") el.classList.add("risk-low");
+    else el.classList.add("risk-idle");
+  }
+
+  function riskVerdictLabel(level, compact = false) {
+    if (level === "high") return compact ? "高风险" : "高风险 · 建议阻断";
+    if (level === "medium") return compact ? "中风险" : "中风险 · 需复核";
+    if (level === "low") return compact ? "低风险" : "低风险 · 兼容演进";
+    return "等待对比";
   }
 
   function resetResultsUI() {
@@ -139,11 +364,37 @@
     els.countWarning.textContent = "0";
     els.countSafe.textContent = "0";
     els.semverBadge.textContent = "--";
-    els.riskBadge.classList.remove("risk-low", "risk-medium", "risk-high");
-    els.riskBadge.classList.add("risk-idle");
+    setRiskPillClass(els.riskBadge, "idle");
     const riskLabelEl = els.riskBadge.querySelector(".risk-label");
     if (riskLabelEl) riskLabelEl.textContent = "等待对比";
     els.riskScore.textContent = "--";
+
+    // Header badge & chip
+    els.navResultsBadge.classList.add("hidden");
+    els.headerVerdictChip.classList.add("hidden");
+    setRiskPillClass(els.headerVerdictChip, "idle");
+    els.workspaceGotoResults.classList.add("hidden");
+
+    // Overview verdict sheet
+    els.overviewVerdictCard.classList.remove("verdict-low", "verdict-medium", "verdict-high");
+    els.overviewVerdictCard.classList.add("verdict-idle");
+    setRiskPillClass(els.overviewRiskBadge, "idle");
+    els.overviewRiskLabel.textContent = "等待对比";
+    els.overviewRiskScore.textContent = "--";
+    els.overviewSemver.textContent = "--";
+    els.overviewRiskMeterFill.style.transform = "scaleX(0)";
+    els.overviewCountBreaking.textContent = "0";
+    els.overviewCountWarning.textContent = "0";
+    els.overviewCountSafe.textContent = "0";
+    els.overviewVerdictSummary.textContent = "请前往工作台修正文档并重新运行对比。";
+    els.overviewTopChanges.innerHTML = `<p class="signal-empty">暂无可用对比结果。</p>`;
+
+    // Subnav counts
+    els.tabCountChanges.textContent = "0";
+    els.tabCountMigration.textContent = "0/0";
+    els.tabCountMock.textContent = "0";
+
+    // Export & mock buttons
     els.btnExportMd.disabled = true;
     els.btnCopyMd.disabled = true;
     els.btnExportJson.disabled = true;
@@ -160,11 +411,13 @@
     });
     els.checklistDone.textContent = "0";
     els.checklistTotal.textContent = "0";
+    els.checklistProgressFill.style.transform = "scaleX(0)";
     if (els.btnToggleAllMigrations) {
       els.btnToggleAllMigrations.disabled = true;
       els.btnToggleAllMigrations.textContent = "全部勾选";
     }
     updateFilterTabLabels(null);
+    updateWorkspaceStatus();
   }
 
   function updateFilterTabLabels(summary) {
@@ -177,7 +430,7 @@
     const total = summary
       ? (summary.breaking ?? 0) + (summary.warning ?? 0) + (summary.safe ?? 0)
       : null;
-    els.filterTabs.forEach((tab) => {
+    els.changeFilterTabs.forEach((tab) => {
       const key = tab.getAttribute("data-filter") || "all";
       const base = labels[key] || key;
       if (!summary) {
@@ -189,31 +442,139 @@
     });
   }
 
+  function updateOverviewVerdict(data) {
+    const {
+      risk_score: score,
+      risk_level: level,
+      summary,
+      recommended_semver: semver,
+      changes = [],
+    } = data;
+    const { title, meta } = getActiveSpecLabels();
+    const breaking = summary.breaking ?? 0;
+    const warning = summary.warning ?? 0;
+    const safe = summary.safe ?? 0;
+
+    els.overviewSpecTitle.textContent = title;
+    els.overviewSpecMeta.textContent = meta;
+
+    els.overviewVerdictCard.classList.remove(
+      "verdict-idle",
+      "verdict-low",
+      "verdict-medium",
+      "verdict-high"
+    );
+    els.overviewVerdictCard.classList.add(`verdict-${level || "low"}`);
+
+    setRiskPillClass(els.overviewRiskBadge, level);
+    els.overviewRiskLabel.textContent = riskVerdictLabel(level, false);
+    els.overviewRiskScore.textContent = String(score);
+    els.overviewSemver.textContent = semver ? semver.toUpperCase() : "NONE";
+
+    const clamped = Math.max(0, Math.min(100, Number(score) || 0));
+    els.overviewRiskMeterFill.style.transform = `scaleX(${clamped / 100})`;
+
+    els.overviewCountBreaking.textContent = String(breaking);
+    els.overviewCountWarning.textContent = String(warning);
+    els.overviewCountSafe.textContent = String(safe);
+
+    if (breaking > 0) {
+      els.overviewVerdictSummary.textContent = `检测到 ${breaking} 项破坏性变更与 ${warning} 项告警，直接发布会导致现有调用方请求失败或解析报错。`;
+    } else if (warning > 0) {
+      els.overviewVerdictSummary.textContent = `无直接阻断项，但存在 ${warning} 项行为或约束告警，建议通知调用方复核后发版。`;
+    } else {
+      els.overviewVerdictSummary.textContent = `未发现破坏性变更，所有 ${safe} 项新增与放宽均向后兼容，可按 ${String(semver || "patch").toUpperCase()} 版本发布。`;
+    }
+
+    const priorityOrder = { breaking: 0, warning: 1, safe: 2 };
+    const sorted = [...changes].sort(
+      (a, b) => (priorityOrder[a.level] ?? 9) - (priorityOrder[b.level] ?? 9)
+    );
+    const top = sorted.slice(0, 3);
+    if (!top.length) {
+      els.overviewTopChanges.innerHTML = `<p class="signal-empty">两版契约语义完全一致，未检测到差异。</p>`;
+    } else {
+      els.overviewTopChanges.innerHTML = top
+        .map(
+          (ch) => `
+          <div class="signal-row">
+            <div class="signal-head">
+              <span class="level-tag level-${escapeHtml(ch.level)}">${escapeHtml(ch.level)}</span>
+              <span class="signal-endpoint mono">${escapeHtml(ch.method)} ${escapeHtml(ch.path)}</span>
+            </div>
+            <p class="signal-detail">${escapeHtml(ch.detail)}</p>
+          </div>
+        `
+        )
+        .join("");
+    }
+  }
+
   function updateHeaderTelemetry(data) {
-    const { risk_score: score, risk_level: level, summary, recommended_semver: semver } = data;
-    els.countBreaking.textContent = String(summary.breaking ?? 0);
-    els.countWarning.textContent = String(summary.warning ?? 0);
-    els.countSafe.textContent = String(summary.safe ?? 0);
+    const {
+      risk_score: score,
+      risk_level: level,
+      summary,
+      recommended_semver: semver,
+      mock,
+    } = data;
+    const breaking = summary.breaking ?? 0;
+    const warning = summary.warning ?? 0;
+    const safe = summary.safe ?? 0;
+    const total = breaking + warning + safe;
+    const { title, meta } = getActiveSpecLabels();
+
+    els.resultsSpecTitle.textContent = `${title} · ${meta}`;
+    els.countBreaking.textContent = String(breaking);
+    els.countWarning.textContent = String(warning);
+    els.countSafe.textContent = String(safe);
     els.semverBadge.textContent = semver ? semver.toUpperCase() : "--";
 
-    els.riskBadge.classList.remove("risk-idle", "risk-low", "risk-medium", "risk-high");
+    setRiskPillClass(els.riskBadge, level);
     const riskLabelEl = els.riskBadge.querySelector(".risk-label");
-    if (level === "high") {
-      els.riskBadge.classList.add("risk-high");
-      riskLabelEl.textContent = "高风险 · Breaking";
-    } else if (level === "medium") {
-      els.riskBadge.classList.add("risk-medium");
-      riskLabelEl.textContent = "中风险 · 需复核";
-    } else {
-      els.riskBadge.classList.add("risk-low");
-      riskLabelEl.textContent = "低风险 · 兼容演进";
-    }
+    if (riskLabelEl) riskLabelEl.textContent = riskVerdictLabel(level, false);
     els.riskScore.textContent = `${score}/100`;
+
+    // Global nav badge & header chip
+    if (breaking > 0) {
+      els.navResultsBadge.textContent = String(breaking);
+      els.navResultsBadge.className = "nav-count mono nav-count-danger";
+    } else if (warning > 0) {
+      els.navResultsBadge.textContent = String(warning);
+      els.navResultsBadge.className = "nav-count mono nav-count-warn";
+    } else {
+      els.navResultsBadge.textContent = String(total);
+      els.navResultsBadge.className = "nav-count mono nav-count-safe";
+    }
+
+    setRiskPillClass(els.headerVerdictChip, level);
+    els.headerVerdictChip.classList.remove("hidden");
+    els.headerVerdictText.textContent = riskVerdictLabel(level, true);
+    els.headerVerdictScore.textContent = `${score}`;
+
+    els.workspaceGotoResults.classList.remove("hidden");
+
+    // Subnav counts
+    els.tabCountChanges.textContent = String(total);
+    const endpointCount = Object.keys((mock && mock.endpoints) || {}).length;
+    els.tabCountMock.textContent = String(endpointCount);
 
     els.btnExportMd.disabled = false;
     els.btnCopyMd.disabled = false;
     els.btnExportJson.disabled = false;
     updateFilterTabLabels(summary);
+    updateOverviewVerdict(data);
+    updateWorkspaceStatus();
+  }
+
+  function setChangeFilter(filterKey) {
+    state.activeFilter = filterKey || "all";
+    els.changeFilterTabs.forEach((t) => {
+      const isActive = (t.getAttribute("data-filter") || "all") === state.activeFilter;
+      t.classList.toggle("active", isActive);
+      t.setAttribute("aria-selected", String(isActive));
+    });
+    renderChanges();
   }
 
   function renderChanges() {
@@ -252,8 +613,8 @@
 
     els.changesContainer.innerHTML = filtered
       .map(
-        (ch, idx) => `
-        <article class="change-row" style="--row-index: ${idx};">
+        (ch) => `
+        <article class="change-row">
           <div class="change-meta">
             <span class="level-tag level-${escapeHtml(ch.level)}">${escapeHtml(ch.level)}</span>
             <span class="method-tag mono">${escapeHtml(ch.method)}</span>
@@ -278,6 +639,14 @@
     ).length;
     els.checklistTotal.textContent = String(total);
     els.checklistDone.textContent = String(done);
+    els.tabCountMigration.textContent = `${done}/${total}`;
+    els.checklistProgressFill.style.transform = `scaleX(${total > 0 ? done / total : 0})`;
+    if (els.nextMigrationLabel) {
+      els.nextMigrationLabel.textContent =
+        total > 0
+          ? `下一步：处理迁移检查表 (${total - done} 项待办)`
+          : "下一步：查看迁移检查表";
+    }
     if (els.btnToggleAllMigrations) {
       els.btnToggleAllMigrations.disabled = total === 0;
       els.btnToggleAllMigrations.textContent = total > 0 && done === total ? "全部取消" : "全部勾选";
@@ -296,7 +665,7 @@
       els.migrationContainer.innerHTML = `
         <div class="empty-state">
           <p class="empty-title">无需破坏性迁移</p>
-          <p class="empty-hint">本次变更无 Breaking 或 Warning 项，可按 Minor/Patch 版本直接平滑发布。</p>
+          <p class="empty-hint">本次变更无 Breaking 或 Warning 项，可按 Minor 或 Patch 版本平滑发布。</p>
         </div>
       `;
       return;
@@ -323,9 +692,15 @@
                   ${escapeHtml(semver)}
                 </span>
               </div>
-              <div class="migration-notes">
-                <div><span class="migration-label">客户端改法：</span>${escapeHtml(mig.client_action || "-")}</div>
-                <div><span class="migration-label">兼容策略：</span>${escapeHtml(mig.compat_strategy || "-")}</div>
+              <div class="migration-grid">
+                <div class="migration-col">
+                  <span class="migration-label">客户端改法</span>
+                  <p class="migration-text">${escapeHtml(mig.client_action || "-")}</p>
+                </div>
+                <div class="migration-col">
+                  <span class="migration-label">兼容策略</span>
+                  <p class="migration-text">${escapeHtml(mig.compat_strategy || "-")}</p>
+                </div>
               </div>
             </div>
           </label>
@@ -418,27 +793,32 @@
     if (!isReq && entry.headers && Object.keys(entry.headers).length > 0) {
       headersHtml = `
         <div class="mock-headers-bar mono">
-          <span class="mock-headers-label">Headers:</span>
+          <span class="mock-headers-label">Response Headers</span>
           <span>${escapeHtml(JSON.stringify(entry.headers))}</span>
         </div>
       `;
     }
 
     els.mockContainer.innerHTML = `
-      <div class="mock-meta-bar mono">
-        <span>${escapeHtml(ep)}</span>
-        <span>${escapeHtml(metaRight)}</span>
+      <div class="mock-viewer">
+        <div class="mock-meta-bar mono">
+          <span class="mock-endpoint-label">${escapeHtml(ep)}</span>
+          <span class="mock-status-label">${escapeHtml(metaRight)}</span>
+        </div>
+        ${headersHtml}
+        <pre class="mock-pre mono" id="mock-json-pre">${escapeHtml(prettyJson)}</pre>
       </div>
-      ${headersHtml}
-      <pre class="mock-pre mono" id="mock-json-pre">${escapeHtml(prettyJson)}</pre>
     `;
   }
 
-  async function runDiff() {
+  async function runDiff(options = {}) {
     if (state.isRunning) return;
+    const navigateOnSuccess = Boolean(options.navigateOnSuccess);
+    const navigateOnError = Boolean(options.navigateOnError);
     clearError();
     state.isRunning = true;
     els.btnRunDiff.disabled = true;
+    updateWorkspaceStatus();
     renderLoadingSkeletons();
 
     try {
@@ -453,31 +833,43 @@
       });
       const data = await resp.json();
       if (!resp.ok) {
-        showError(data);
         state.diffData = null;
         state.checkedMigrations = new Set();
         resetResultsUI();
-        els.changesContainer.innerHTML = `
+        if (navigateOnError && state.activeView !== "workspace") {
+          navigateTo("workspace");
+        }
+        showError(data, { focus: navigateOnError || state.activeView === "workspace" });
+        const errHtml = `
           <div class="empty-state">
             <p class="empty-title">等待修复契约语法</p>
-            <p class="empty-hint">请根据上方定位提示修正文档后重新点击开始对比。</p>
+            <p class="empty-hint">请前往工作台根据定位提示修正文档后重新运行对比。</p>
           </div>
         `;
-        els.migrationContainer.innerHTML = els.changesContainer.innerHTML;
-        els.mockContainer.innerHTML = els.changesContainer.innerHTML;
+        els.changesContainer.innerHTML = errHtml;
+        els.migrationContainer.innerHTML = errHtml;
+        els.mockContainer.innerHTML = errHtml;
         return;
       }
 
       state.diffData = data;
       state.checkedMigrations = new Set();
+      state.isDirty = false;
       updateHeaderTelemetry(data);
       renderChanges();
       renderMigrationChecklist();
       renderMockPreview();
+
+      if (navigateOnSuccess) {
+        navigateTo("results", { resultTab: "changes" });
+      }
     } catch (err) {
       state.diffData = null;
       state.checkedMigrations = new Set();
       resetResultsUI();
+      if (navigateOnError && state.activeView !== "workspace") {
+        navigateTo("workspace");
+      }
       showError({ error: `网络或服务请求失败: ${err.message}` });
       const errHtml = `
         <div class="empty-state">
@@ -491,6 +883,7 @@
     } finally {
       state.isRunning = false;
       els.btnRunDiff.disabled = false;
+      updateWorkspaceStatus();
     }
   }
 
@@ -605,27 +998,39 @@
         }, 1600);
       }
     } else {
-      showError({
-        error: `剪贴板写入失败，请手动复制或使用导出功能 (${lastErr ? lastErr.message : "unsupported"})`,
-      });
+      showError(
+        {
+          error: `剪贴板写入失败，请手动复制或使用导出功能 (${lastErr ? lastErr.message : "unsupported"})`,
+        },
+        { inlineInResults: state.activeView === "results" }
+      );
     }
   }
 
-  function loadExample(example, autoRun = true) {
+  function syncActiveExampleIndicators() {
+    els.examplesList.querySelectorAll(".example-pill").forEach((btn) => {
+      btn.classList.toggle("active", btn.getAttribute("data-example-id") === state.activeExampleId);
+    });
+    els.overviewExamplesList.querySelectorAll(".scenario-item").forEach((btn) => {
+      btn.classList.toggle("active", btn.getAttribute("data-example-id") === state.activeExampleId);
+    });
+  }
+
+  function loadExample(example, autoRun = true, runOptions = {}) {
     state.activeExampleId = example.id;
+    state.isDirty = false;
     els.editorOld.value = example.old;
     els.editorNew.value = example.new;
     els.formatSelect.value = example.format || "auto";
     updateLineCount(els.editorOld, els.oldLines);
     updateLineCount(els.editorNew, els.newLines);
     clearError();
-
-    els.examplesList.querySelectorAll(".example-pill").forEach((btn) => {
-      btn.classList.toggle("active", btn.getAttribute("data-example-id") === example.id);
-    });
+    syncActiveExampleIndicators();
 
     if (autoRun) {
-      runDiff();
+      runDiff(runOptions);
+    } else {
+      updateWorkspaceStatus();
     }
   }
 
@@ -634,26 +1039,52 @@
       const resp = await fetch("/api/examples");
       const data = await resp.json();
       state.examples = data.examples || [];
+
       els.examplesList.innerHTML = "";
+      els.overviewExamplesList.innerHTML = "";
+
       state.examples.forEach((ex) => {
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "example-pill";
-        btn.setAttribute("data-example-id", ex.id);
-        btn.title = ex.description || ex.title;
-        btn.innerHTML = `
+        // Workspace pill
+        const pill = document.createElement("button");
+        pill.type = "button";
+        pill.className = "example-pill";
+        pill.setAttribute("data-example-id", ex.id);
+        pill.title = ex.description || ex.title;
+        pill.innerHTML = `
           <span>${escapeHtml(ex.title)}</span>
-          <span class="example-pill-fmt">${escapeHtml(ex.format || "yaml")}</span>
+          <span class="example-pill-fmt mono">${escapeHtml(ex.format || "yaml")}</span>
         `;
-        btn.addEventListener("click", () => loadExample(ex, true));
-        els.examplesList.appendChild(btn);
+        pill.addEventListener("click", () => loadExample(ex, true, { navigateOnSuccess: false }));
+        els.examplesList.appendChild(pill);
+
+        // Overview editorial scenario row
+        const row = document.createElement("button");
+        row.type = "button";
+        row.className = "scenario-item";
+        row.setAttribute("data-example-id", ex.id);
+        row.innerHTML = `
+          <div class="scenario-body">
+            <div class="scenario-title-row">
+              <span class="scenario-title">${escapeHtml(ex.title)}</span>
+              <span class="scenario-fmt mono">${escapeHtml(ex.format || "yaml")}</span>
+            </div>
+            <p class="scenario-desc">${escapeHtml(ex.subtitle || ex.description || "")}</p>
+          </div>
+          <svg class="scenario-arrow" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="9 18 15 12 9 6" />
+          </svg>
+        `;
+        row.addEventListener("click", () => loadExample(ex, true, { navigateOnSuccess: false }));
+        els.overviewExamplesList.appendChild(row);
       });
 
       if (state.examples.length > 0) {
-        loadExample(state.examples[0], true);
+        loadExample(state.examples[0], true, { navigateOnSuccess: false, navigateOnError: false });
       }
     } catch (err) {
       showError({ error: `加载内置示例失败: ${err.message}` });
+      els.overviewVerdictSummary.textContent = `加载内置示例失败: ${err.message}`;
+      els.overviewTopChanges.innerHTML = "";
     }
   }
 
@@ -673,7 +1104,57 @@
     });
   }
 
-  // Wire up events
+  // Navigation event wiring
+  els.navTabs.forEach((link) => {
+    link.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      navigateTo(link.getAttribute("data-nav-view"));
+    });
+  });
+
+  document.querySelectorAll("[data-goto-view]").forEach((el) => {
+    el.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      navigateTo(el.getAttribute("data-goto-view"));
+    });
+  });
+
+  document.querySelectorAll("[data-filter-jump]").forEach((el) => {
+    el.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      const filterKey = el.getAttribute("data-filter-jump");
+      setChangeFilter(filterKey);
+      navigateTo("results", { resultTab: "changes" });
+    });
+  });
+
+  if (els.headerVerdictChip) {
+    els.headerVerdictChip.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      navigateTo("results", { resultTab: "changes" });
+    });
+  }
+
+  els.resultSubnavTabs.forEach((tab) => {
+    tab.addEventListener("click", () => {
+      const next = tab.getAttribute("data-result-tab");
+      navigateTo("results", { resultTab: next, scrollTop: false });
+    });
+  });
+
+  document.querySelectorAll("[data-result-tab-jump]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const next = btn.getAttribute("data-result-tab-jump");
+      navigateTo("results", { resultTab: next, scrollTop: true });
+    });
+  });
+
+  window.addEventListener("hashchange", () => {
+    const route = parseRouteFromHash();
+    navigateTo(route.view, { resultTab: route.resultTab, updateHash: false, scrollTop: false });
+  });
+
+  // Editor event wiring
   els.editorOld.addEventListener("input", () => {
     updateLineCount(els.editorOld, els.oldLines);
     clearActiveExamplePill();
@@ -706,30 +1187,28 @@
     els.editorNew.value = tmp;
     updateLineCount(els.editorOld, els.oldLines);
     updateLineCount(els.editorNew, els.newLines);
+    state.isDirty = true;
+    updateWorkspaceStatus();
     if (els.editorOld.value.trim() && els.editorNew.value.trim()) {
-      runDiff();
+      runDiff({ navigateOnSuccess: false, navigateOnError: false });
     }
   });
 
-  els.btnRunDiff.addEventListener("click", runDiff);
+  els.btnRunDiff.addEventListener("click", () => {
+    runDiff({ navigateOnSuccess: true, navigateOnError: true });
+  });
   els.btnDismissError.addEventListener("click", clearError);
 
   document.addEventListener("keydown", (ev) => {
     if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter") {
       ev.preventDefault();
-      runDiff();
+      runDiff({ navigateOnSuccess: true, navigateOnError: true });
     }
   });
 
-  els.filterTabs.forEach((tab) => {
+  els.changeFilterTabs.forEach((tab) => {
     tab.addEventListener("click", () => {
-      state.activeFilter = tab.getAttribute("data-filter") || "all";
-      els.filterTabs.forEach((t) => {
-        const isActive = t === tab;
-        t.classList.toggle("active", isActive);
-        t.setAttribute("aria-selected", String(isActive));
-      });
-      renderChanges();
+      setChangeFilter(tab.getAttribute("data-filter") || "all");
     });
   });
 
@@ -801,5 +1280,8 @@
     );
   });
 
+  // Boot from hash route & load examples
+  const initialRoute = parseRouteFromHash();
+  navigateTo(initialRoute.view, { resultTab: initialRoute.resultTab, updateHash: false });
   initExamples();
 })();
