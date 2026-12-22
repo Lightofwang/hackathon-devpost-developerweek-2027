@@ -5,14 +5,16 @@ Run directly:
 
 Measures breaking-change detection precision/recall/F1, warning-change F1,
 false-alarm rate on cosmetic & safe evolutions, direction-aware accuracy,
-SemVer bump accuracy, and runtime latency on the exact same labeled benchmark
-of 18 OpenAPI 3.x / JSON Schema contract pairs.
+SemVer bump accuracy, exact-case match rate, and avg/p95 runtime latency
+on the exact same labeled benchmark of 26 OpenAPI 3.x / JSON Schema contract pairs.
 """
 
 from __future__ import annotations
 
+from collections import Counter
 import difflib
 import json
+import math
 import sys
 import time
 from dataclasses import dataclass
@@ -47,7 +49,7 @@ def _json_str(obj: dict[str, Any]) -> str:
 
 
 def build_benchmark() -> list[BenchmarkCase]:
-    """Construct 18 deterministic OpenAPI 3.x / JSON Schema v1->v2 benchmark cases."""
+    """Construct 26 deterministic OpenAPI 3.x / JSON Schema v1->v2 benchmark cases."""
     cases: list[BenchmarkCase] = []
 
     # 1-3: Built-in example pairs
@@ -1153,6 +1155,494 @@ paths:
         )
     )
 
+    # 19: Security auth added on public endpoint & OAuth scope narrowed on inherited endpoint
+    sec_old = _json_str(
+        {
+            "openapi": "3.0.3",
+            "info": {"title": "Admin API", "version": "1.0.0"},
+            "security": [{"OAuth2": ["read"]}],
+            "paths": {
+                "/healthz": {"get": {"security": [], "responses": {"200": {"description": "ok"}}}},
+                "/audit": {"get": {"responses": {"200": {"description": "ok"}}}},
+            },
+        }
+    )
+    sec_new = _json_str(
+        {
+            "openapi": "3.0.3",
+            "info": {"title": "Admin API", "version": "2.0.0"},
+            "security": [{"OAuth2": ["read", "audit:export"]}],
+            "paths": {
+                "/healthz": {
+                    "get": {
+                        "security": [{"BearerAuth": []}],
+                        "responses": {"200": {"description": "ok"}},
+                    }
+                },
+                "/audit": {"get": {"responses": {"200": {"description": "ok"}}}},
+            },
+        }
+    )
+    cases.append(
+        BenchmarkCase(
+            case_id="security_auth_added_and_scope_narrowed",
+            category="security_breaking",
+            old_spec=sec_old,
+            new_spec=sec_new,
+            fmt="json",
+            expected_breaking_kinds=("security_scope_narrowed", "security_requirement_added"),
+            expected_warning_count=0,
+            expected_semver="major",
+            direction_sensitive=False,
+            notes="Public endpoint adds BearerAuth and inherited endpoint narrows OAuth2 scopes.",
+        )
+    )
+
+    # 20: Alternative OR security option added (safe, backward-compatible)
+    sec_alt_old = _json_str(
+        {
+            "openapi": "3.0.3",
+            "info": {"title": "Partner API", "version": "1.0.0"},
+            "paths": {
+                "/partners": {
+                    "get": {
+                        "security": [{"ApiKey": []}],
+                        "responses": {"200": {"description": "ok"}},
+                    }
+                }
+            },
+        }
+    )
+    sec_alt_new = _json_str(
+        {
+            "openapi": "3.0.3",
+            "info": {"title": "Partner API", "version": "1.1.0"},
+            "paths": {
+                "/partners": {
+                    "get": {
+                        "security": [{"ApiKey": []}, {"BearerAuth": []}],
+                        "responses": {"200": {"description": "ok"}},
+                    }
+                }
+            },
+        }
+    )
+    cases.append(
+        BenchmarkCase(
+            case_id="security_alternative_auth_added_safe",
+            category="safe_evolution",
+            old_spec=sec_alt_old,
+            new_spec=sec_alt_new,
+            fmt="json",
+            expected_breaking_kinds=(),
+            expected_warning_count=0,
+            expected_semver="minor",
+            direction_sensitive=True,
+            notes="Adds alternative BearerAuth OR branch while preserving ApiKey (safe).",
+        )
+    )
+
+    # 21: Path parameter renamed + inner response breaking field removed
+    p_ren_old = _json_str(
+        {
+            "openapi": "3.0.3",
+            "info": {"title": "Orders API", "version": "1.0.0"},
+            "paths": {
+                "/orders/{orderId}": {
+                    "get": {
+                        "parameters": [
+                            {"name": "orderId", "in": "path", "required": True, "schema": {"type": "string"}}
+                        ],
+                        "responses": {
+                            "200": {
+                                "description": "ok",
+                                "content": {
+                                    "application/json": {
+                                        "schema": {
+                                            "type": "object",
+                                            "required": ["order_id", "legacy_code"],
+                                            "properties": {
+                                                "order_id": {"type": "string"},
+                                                "legacy_code": {"type": "string"},
+                                            },
+                                        }
+                                    }
+                                },
+                            }
+                        },
+                    }
+                }
+            },
+        }
+    )
+    p_ren_new = _json_str(
+        {
+            "openapi": "3.0.3",
+            "info": {"title": "Orders API", "version": "2.0.0"},
+            "paths": {
+                "/orders/{order_id}": {
+                    "get": {
+                        "parameters": [
+                            {"name": "order_id", "in": "path", "required": True, "schema": {"type": "string"}}
+                        ],
+                        "responses": {
+                            "200": {
+                                "description": "ok",
+                                "content": {
+                                    "application/json": {
+                                        "schema": {
+                                            "type": "object",
+                                            "required": ["order_id"],
+                                            "properties": {"order_id": {"type": "string"}},
+                                        }
+                                    }
+                                },
+                            }
+                        },
+                    }
+                }
+            },
+        }
+    )
+    cases.append(
+        BenchmarkCase(
+            case_id="path_param_renamed_with_inner_change",
+            category="path_templating",
+            old_spec=p_ren_old,
+            new_spec=p_ren_new,
+            fmt="json",
+            expected_breaking_kinds=("path_param_renamed", "required_field_removed"),
+            expected_warning_count=0,
+            expected_semver="major",
+            direction_sensitive=False,
+            notes="Path template {orderId}->{order_id} paired so inner response field removal is also caught.",
+        )
+    )
+
+    # 22: oneOf component $ref renamed with identical schema structure (cosmetic noop)
+    oneof_ren_old = _json_str(
+        {
+            "openapi": "3.0.3",
+            "info": {"title": "Checkout", "version": "1.0.0"},
+            "paths": {
+                "/methods": {
+                    "post": {
+                        "requestBody": {
+                            "required": True,
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "oneOf": [
+                                            {"$ref": "#/components/schemas/CardOld"},
+                                            {"$ref": "#/components/schemas/BankOld"},
+                                        ]
+                                    }
+                                }
+                            },
+                        },
+                        "responses": {"200": {"description": "ok"}},
+                    }
+                }
+            },
+            "components": {
+                "schemas": {
+                    "CardOld": {
+                        "type": "object",
+                        "required": ["pan"],
+                        "properties": {"pan": {"type": "string"}},
+                    },
+                    "BankOld": {
+                        "type": "object",
+                        "required": ["iban"],
+                        "properties": {"iban": {"type": "string"}},
+                    },
+                }
+            },
+        }
+    )
+    oneof_ren_new = _json_str(
+        {
+            "openapi": "3.0.3",
+            "info": {"title": "Checkout", "version": "1.0.1"},
+            "paths": {
+                "/methods": {
+                    "post": {
+                        "requestBody": {
+                            "required": True,
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "oneOf": [
+                                            {"$ref": "#/components/schemas/CardV2"},
+                                            {"$ref": "#/components/schemas/BankV2"},
+                                        ]
+                                    }
+                                }
+                            },
+                        },
+                        "responses": {"200": {"description": "ok"}},
+                    }
+                }
+            },
+            "components": {
+                "schemas": {
+                    "CardV2": {
+                        "type": "object",
+                        "required": ["pan"],
+                        "properties": {"pan": {"type": "string"}},
+                    },
+                    "BankV2": {
+                        "type": "object",
+                        "required": ["iban"],
+                        "properties": {"iban": {"type": "string"}},
+                    },
+                }
+            },
+        }
+    )
+    cases.append(
+        BenchmarkCase(
+            case_id="oneof_component_ref_renamed_equiv",
+            category="cosmetic_noop",
+            old_spec=oneof_ren_old,
+            new_spec=oneof_ren_new,
+            fmt="json",
+            expected_breaking_kinds=(),
+            expected_warning_count=0,
+            expected_semver="none",
+            direction_sensitive=False,
+            notes="oneOf $ref components renamed with identical structural fingerprint (no breaking/warning).",
+        )
+    )
+
+    # 23: Response header removed (breaking) + new response header added (safe)
+    hdr_old = _json_str(
+        {
+            "openapi": "3.0.3",
+            "info": {"title": "Quota API", "version": "1.0.0"},
+            "paths": {
+                "/quota": {
+                    "get": {
+                        "responses": {
+                            "200": {
+                                "description": "ok",
+                                "headers": {
+                                    "X-RateLimit-Remaining": {"schema": {"type": "integer"}}
+                                },
+                            }
+                        }
+                    }
+                }
+            },
+        }
+    )
+    hdr_new = _json_str(
+        {
+            "openapi": "3.0.3",
+            "info": {"title": "Quota API", "version": "2.0.0"},
+            "paths": {
+                "/quota": {
+                    "get": {
+                        "responses": {
+                            "200": {
+                                "description": "ok",
+                                "headers": {
+                                    "X-Trace-Id": {"schema": {"type": "string", "format": "uuid"}}
+                                },
+                            }
+                        }
+                    }
+                }
+            },
+        }
+    )
+    cases.append(
+        BenchmarkCase(
+            case_id="response_header_removed_and_added",
+            category="response_breaking",
+            old_spec=hdr_old,
+            new_spec=hdr_new,
+            fmt="json",
+            expected_breaking_kinds=("header_removed",),
+            expected_warning_count=0,
+            expected_semver="major",
+            direction_sensitive=False,
+            notes="200 response drops X-RateLimit-Remaining (breaking) and adds X-Trace-Id (safe).",
+        )
+    )
+
+    # 24: Response maxLength widened -> warning (direction-sensitive)
+    resp_wide_old = _json_str(
+        {
+            "openapi": "3.0.3",
+            "info": {"title": "Notes API", "version": "1.0.0"},
+            "paths": {
+                "/notes": {
+                    "get": {
+                        "responses": {
+                            "200": {
+                                "description": "ok",
+                                "content": {
+                                    "application/json": {
+                                        "schema": {
+                                            "type": "object",
+                                            "properties": {"summary": {"type": "string", "maxLength": 50}},
+                                        }
+                                    }
+                                },
+                            }
+                        }
+                    }
+                }
+            },
+        }
+    )
+    resp_wide_new = _json_str(
+        {
+            "openapi": "3.0.3",
+            "info": {"title": "Notes API", "version": "1.1.0"},
+            "paths": {
+                "/notes": {
+                    "get": {
+                        "responses": {
+                            "200": {
+                                "description": "ok",
+                                "content": {
+                                    "application/json": {
+                                        "schema": {
+                                            "type": "object",
+                                            "properties": {"summary": {"type": "string", "maxLength": 200}},
+                                        }
+                                    }
+                                },
+                            }
+                        }
+                    }
+                }
+            },
+        }
+    )
+    cases.append(
+        BenchmarkCase(
+            case_id="response_constraint_widened_warning",
+            category="warning_evolution",
+            old_spec=resp_wide_old,
+            new_spec=resp_wide_new,
+            fmt="json",
+            expected_breaking_kinds=(),
+            expected_warning_count=1,
+            expected_semver="minor",
+            direction_sensitive=True,
+            notes="Response field maxLength 50->200 warns fixed-buffer consumers (whereas request widening is safe).",
+        )
+    )
+
+    # 25: Request minProperties / maxProperties tightened
+    props_old = _json_str(
+        {
+            "openapi": "3.0.3",
+            "info": {"title": "Metadata API", "version": "1.0.0"},
+            "paths": {
+                "/metadata": {
+                    "put": {
+                        "requestBody": {
+                            "required": True,
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "minProperties": 1,
+                                        "maxProperties": 10,
+                                        "additionalProperties": {"type": "string"},
+                                    }
+                                }
+                            },
+                        },
+                        "responses": {"200": {"description": "ok"}},
+                    }
+                }
+            },
+        }
+    )
+    props_new = _json_str(
+        {
+            "openapi": "3.0.3",
+            "info": {"title": "Metadata API", "version": "2.0.0"},
+            "paths": {
+                "/metadata": {
+                    "put": {
+                        "requestBody": {
+                            "required": True,
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "minProperties": 2,
+                                        "maxProperties": 4,
+                                        "additionalProperties": {"type": "string"},
+                                    }
+                                }
+                            },
+                        },
+                        "responses": {"200": {"description": "ok"}},
+                    }
+                }
+            },
+        }
+    )
+    cases.append(
+        BenchmarkCase(
+            case_id="min_max_properties_request_narrowed",
+            category="json_schema_constraints",
+            old_spec=props_old,
+            new_spec=props_new,
+            fmt="json",
+            expected_breaking_kinds=("constraint_narrowed", "constraint_narrowed"),
+            expected_warning_count=0,
+            expected_semver="major",
+            direction_sensitive=True,
+            notes="Request object tightens minProperties 1->2 and maxProperties 10->4.",
+        )
+    )
+
+    # 26: Second known limitation probe — JSON Schema conditional if/then/else subschemas
+    cond_old = _json_str(
+        {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+                "country": {"type": "string"},
+                "postal_code": {"type": "string"},
+            },
+        }
+    )
+    cond_new = _json_str(
+        {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+                "country": {"type": "string"},
+                "postal_code": {"type": "string"},
+            },
+            "if": {"properties": {"country": {"const": "US"}}},
+            "then": {"required": ["postal_code"]},
+        }
+    )
+    cases.append(
+        BenchmarkCase(
+            case_id="conditional_if_then_else_limitation",
+            category="limitation_probe",
+            old_spec=cond_old,
+            new_spec=cond_new,
+            fmt="json",
+            expected_breaking_kinds=("required_field_added",),
+            expected_warning_count=0,
+            expected_semver="major",
+            direction_sensitive=False,
+            notes="Known limitation probe: JSON Schema if/then/else conditional requirements are not evaluated.",
+        )
+    )
+
     return cases
 
 
@@ -1312,16 +1802,28 @@ def _score_breaking_counts(predicted: int, expected: int) -> tuple[int, int, int
     return tp, fp, fn
 
 
+def _score_kind_multiset(predicted_kinds: list[str], expected_kinds: tuple[str, ...]) -> tuple[int, int, int]:
+    pred_c = Counter(predicted_kinds)
+    exp_c = Counter(expected_kinds)
+    tp = sum((pred_c & exp_c).values())
+    fp = sum((pred_c - exp_c).values())
+    fn = sum((exp_c - pred_c).values())
+    return tp, fp, fn
+
+
 def _evaluate_system(
     cases: list[BenchmarkCase], runner_fn
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     brk_tp = brk_fp = brk_fn = 0
+    kind_tp = kind_fp = kind_fn = 0
     warn_tp = warn_fp = warn_fn = 0
     semver_ok = 0
+    exact_case_ok = 0
     dir_ok = 0
     dir_total = 0
     cosmetic_fp_cases = 0
     cosmetic_or_safe_total = 0
+    has_kind_predictions = False
     times_ms: list[float] = []
     rows: list[dict[str, Any]] = []
 
@@ -1339,6 +1841,17 @@ def _evaluate_system(
         brk_fp += fp
         brk_fn += fn
 
+        pred_kinds = res.get("breaking_kinds")
+        if pred_kinds is not None:
+            has_kind_predictions = True
+            ktp, kfp, kfn = _score_kind_multiset(pred_kinds, case.expected_breaking_kinds)
+            kind_tp += ktp
+            kind_fp += kfp
+            kind_fn += kfn
+            kinds_match = Counter(pred_kinds) == Counter(case.expected_breaking_kinds)
+        else:
+            kinds_match = pred_brk == exp_brk
+
         exp_warn = case.expected_warning_count
         pred_warn = res["warning_count"]
         wtp, wfp, wfn = _score_breaking_counts(pred_warn, exp_warn)
@@ -1349,9 +1862,17 @@ def _evaluate_system(
         if res["recommended_semver"] == case.expected_semver:
             semver_ok += 1
 
+        if (
+            pred_brk == exp_brk
+            and pred_warn == exp_warn
+            and res["recommended_semver"] == case.expected_semver
+            and kinds_match
+        ):
+            exact_case_ok += 1
+
         if case.direction_sensitive:
             dir_total += 1
-            if pred_brk == exp_brk and res["recommended_semver"] == case.expected_semver:
+            if pred_brk == exp_brk and pred_warn == exp_warn and res["recommended_semver"] == case.expected_semver:
                 dir_ok += 1
 
         if exp_brk == 0:
@@ -1378,6 +1899,10 @@ def _evaluate_system(
 
     bp, br, bf1 = prf(brk_tp, brk_fp, brk_fn)
     wp, wr, wf1 = prf(warn_tp, warn_fp, warn_fn)
+    kp, kr, kf1 = prf(kind_tp, kind_fp, kind_fn) if has_kind_predictions else (None, None, None)
+
+    sorted_times = sorted(times_ms)
+    p95_idx = max(0, min(len(sorted_times) - 1, math.ceil(0.95 * len(sorted_times)) - 1))
 
     metrics = {
         "tp": brk_tp,
@@ -1386,6 +1911,9 @@ def _evaluate_system(
         "precision_pct": bp,
         "recall_pct": br,
         "f1_pct": bf1,
+        "kind_precision_pct": kp,
+        "kind_recall_pct": kr,
+        "kind_f1_pct": kf1,
         "warning_precision_pct": wp,
         "warning_recall_pct": wr,
         "warning_f1_pct": wf1,
@@ -1396,7 +1924,10 @@ def _evaluate_system(
         "direction_aware_pct": round(dir_ok / dir_total * 100, 1) if dir_total else 0.0,
         "semver_correct": semver_ok,
         "semver_accuracy_pct": round(semver_ok / len(cases) * 100, 1),
+        "exact_case_correct": exact_case_ok,
+        "exact_case_pct": round(exact_case_ok / len(cases) * 100, 1),
         "avg_latency_ms": round(sum(times_ms) / len(times_ms), 3),
+        "p95_latency_ms": round(sorted_times[p95_idx], 3),
     }
     return metrics, rows
 
@@ -1415,6 +1946,7 @@ def run_experiment() -> dict[str, Any]:
         res, _ = compute_diff(c.old_spec, c.new_spec, fmt=c.fmt)
         return {
             "breaking_count": res["summary"]["breaking"],
+            "breaking_kinds": [ch["kind"] for ch in res["changes"] if ch["level"] == "breaking"],
             "warning_count": res["summary"]["warning"],
             "recommended_semver": res["recommended_semver"],
             "risk_score": res["risk_score"],
@@ -1470,13 +2002,15 @@ if __name__ == "__main__":
         ("Baseline-2 (Canonical )", s),
         ("ContractDiff (Semantic)", c),
     ):
+        kind_str = f" | Kind F1: {m['kind_f1_pct']}%" if m.get("kind_f1_pct") is not None else ""
         print(
-            f"{name} -> Breaking P/R/F1: {m['precision_pct']}%/{m['recall_pct']}%/{m['f1_pct']}% "
+            f"{name} -> Breaking P/R/F1: {m['precision_pct']}%/{m['recall_pct']}%/{m['f1_pct']}%{kind_str} "
             f"| Warn F1: {m['warning_f1_pct']}% "
             f"| False-Alarm: {m['non_breaking_false_alarm_pct']}% ({m['non_breaking_false_alarm_cases']}/{nb}) "
             f"| Dir-Aware: {m['direction_aware_pct']}% ({m['direction_aware_correct']}/{ds}) "
             f"| SemVer: {m['semver_accuracy_pct']}% ({m['semver_correct']}/{n}) "
-            f"| Latency: {m['avg_latency_ms']} ms"
+            f"| Exact-Case: {m['exact_case_pct']}% ({m['exact_case_correct']}/{n}) "
+            f"| Avg/P95: {m['avg_latency_ms']}/{m['p95_latency_ms']} ms"
         )
     print("\n--- Per-case breakdown ---")
     for row in report["cases"]:
