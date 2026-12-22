@@ -472,6 +472,12 @@
     els.overviewSemver.textContent = semver ? semver.toUpperCase() : "NONE";
 
     const clamped = Math.max(0, Math.min(100, Number(score) || 0));
+    if (els.overviewVerdictCard.dataset.hydrated === "true") {
+      els.overviewVerdictCard.classList.add("meter-animated");
+    } else {
+      els.overviewVerdictCard.classList.remove("meter-animated");
+      els.overviewVerdictCard.dataset.hydrated = "true";
+    }
     els.overviewRiskMeterFill.style.transform = `scaleX(${clamped / 100})`;
 
     els.overviewCountBreaking.textContent = String(breaking);
@@ -1057,7 +1063,10 @@
         pill.addEventListener("click", () => loadExample(ex, true, { navigateOnSuccess: false }));
         els.examplesList.appendChild(pill);
 
-        // Overview editorial scenario row
+        // Overview editorial scenario row (strip redundant format prefix from subtitle)
+        const cleanSubtitle = String(ex.subtitle || ex.description || "")
+          .replace(/^(YAML|JSON)\s*[·•-]\s*/i, "")
+          .trim();
         const row = document.createElement("button");
         row.type = "button";
         row.className = "scenario-item";
@@ -1068,7 +1077,7 @@
               <span class="scenario-title">${escapeHtml(ex.title)}</span>
               <span class="scenario-fmt mono">${escapeHtml(ex.format || "yaml")}</span>
             </div>
-            <p class="scenario-desc">${escapeHtml(ex.subtitle || ex.description || "")}</p>
+            <p class="scenario-desc">${escapeHtml(cleanSubtitle)}</p>
           </div>
           <svg class="scenario-arrow" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <polyline points="9 18 15 12 9 6" />
