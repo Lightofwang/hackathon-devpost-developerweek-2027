@@ -12,10 +12,15 @@ HTTP_METHODS = ("get", "post", "put", "patch", "delete", "head", "options", "tra
 
 BREAKING_WEIGHTS = {
     "path_removed": 25,
+    "path_param_renamed": 16,
     "method_removed": 22,
     "status_code_removed": 20,
+    "security_requirement_added": 20,
+    "security_scheme_removed": 18,
+    "security_scope_narrowed": 16,
     "request_body_removed": 18,
     "media_type_removed": 18,
+    "header_removed": 15,
     "param_removed": 16,
     "required_param_added": 16,
     "param_became_required": 16,
@@ -48,6 +53,8 @@ _ALLOF_COPY_KEYS = (
     "maxLength",
     "minItems",
     "maxItems",
+    "minProperties",
+    "maxProperties",
     "uniqueItems",
     "additionalProperties",
     "nullable",
@@ -529,6 +536,31 @@ def _build_migration(
                 f"移除或迁移客户端对已删除 schema 变体的构造/解析代码。",
                 "服务端在兼容期内继续支持已下线变体的反序列化映射。",
             ),
+            "path_param_renamed": (
+                f"同步 {target} 路径参数占位符名称",
+                "重新生成客户端 SDK 或更新按参数名绑定的路由调用代码。",
+                "在服务端网关保留旧参数别名映射，或在文档发布窗口期提前公告。",
+            ),
+            "security_requirement_added": (
+                f"为 {target} 配置认证凭证",
+                f"更新客户端请求拦截器，按新版鉴权方案附加 Token/API Key。",
+                "服务端可先以宽松/影子鉴权模式运行（记录未认证请求告警），再强制拦截。",
+            ),
+            "security_scheme_removed": (
+                f"切换 {target} 已下线的认证方式",
+                "将客户端鉴权头/凭据迁移至新版保留的认证方案。",
+                "在兼容期继续接受旧认证方式并下发迁移告警响应头。",
+            ),
+            "security_scope_narrowed": (
+                f"扩展 {target} 所需 OAuth Scope / 权限",
+                "在客户端申请凭据与授权引导中补充新增的 Scope 权限。",
+                "服务端在过渡期对持有旧 Scope 的既有 Token 放行并提示续签升级。",
+            ),
+            "header_removed": (
+                f"移除对响应头{loc_label}的依赖",
+                f"更新客户端响应解析逻辑，不再读取已删除的响应头{loc_label}。",
+                "服务端在过渡期内保留该响应头并标注 deprecated。",
+            ),
         }
         title, client_action, compat_strategy = templates.get(
             kind,
@@ -565,6 +597,13 @@ def _build_migration(
                 "title": f"规划弃用项迁移时间表{loc_label}",
                 "client_action": f"避免新代码继续依赖已标记 deprecated 的接口/字段{loc_label}，并规划调用方切换至推荐替代方案。",
                 "compat_strategy": "在响应头补充 Deprecation / Sunset 日期并跟踪存量调用方流量清零后再下线。",
+                "semver_bump": "minor",
+            }
+        if kind == "constraint_widened":
+            return {
+                "title": f"检查响应上限放宽兼容性{loc_label}",
+                "client_action": f"确认客户端存储列宽、缓冲区与表单校验可容纳放宽后的响应边界{loc_label}。",
+                "compat_strategy": "在发布说明中标注字段长度/数值上限变化，排查下游定长截断风险。",
                 "semver_bump": "minor",
             }
         return {
@@ -622,6 +661,36 @@ def _variant_signature(variant: Any, root_doc: dict[str, Any]) -> str:
     if t:
         return str(t)
     return json.dumps(resolved, sort_keys=True, ensure_ascii=False)[:64]
+
+
+def _structural_variant_signature(variant: Any, root_doc: dict[str, Any]) -> str:
+    """Compute a structural fingerprint independent of component $ref naming."""
+    if not isinstance(variant, dict):
+        return str(variant)
+    resolved = _merge_all_of(variant, root_doc, frozenset())
+    t = resolved.get("type")
+    fmt = resolved.get("format")
+    props = resolved.get("properties")
+    if isinstance(props, dict) and props:
+        prop_parts: list[str] = []
+        for k in sorted(props):
+            sub = _merge_all_of(props[k] or {}, root_doc, frozenset()) if isinstance(props[k], dict) else {}
+            sub_t = sub.get("type")
+            if "const" in sub:
+                prop_parts.append(f"{k}={sub['const']!r}")
+            elif isinstance(sub.get("enum"), list) and len(sub["enum"]) <= 3:
+                prop_parts.append(f"{k}:enum({','.join(map(str, sub['enum']))})")
+            elif sub_t:
+                prop_parts.append(f"{k}:{sub_t}")
+            else:
+                prop_parts.append(k)
+        req = ",".join(sorted(resolved.get("required") or []))
+        return f"struct({';'.join(prop_parts)}|req:{req})"
+    if t and fmt:
+        return f"struct({t}<{fmt}>)"
+    if t:
+        return f"struct({t})"
+    return f"struct({json.dumps(resolved, sort_keys=True, ensure_ascii=False)[:80]})"
 
 
 def _compare_schemas(
@@ -794,6 +863,29 @@ def _compare_schemas(
 
             removed_sigs = [s for s in old_sigs if s not in new_map]
             added_sigs = [s for s in new_sigs if s not in old_map]
+
+            # Match $ref-renamed variants that share an identical structural fingerprint
+            paired_renames: list[tuple[str, str]] = []
+            if removed_sigs and added_sigs:
+                added_by_struct: dict[str, list[str]] = {}
+                for sig in added_sigs:
+                    if isinstance(new_map[sig], dict) and "$ref" in new_map[sig]:
+                        st = _structural_variant_signature(new_map[sig], new_root)
+                        added_by_struct.setdefault(st, []).append(sig)
+                remaining_removed: list[str] = []
+                matched_added: set[str] = set()
+                for sig in removed_sigs:
+                    if isinstance(old_map[sig], dict) and "$ref" in old_map[sig]:
+                        st = _structural_variant_signature(old_map[sig], old_root)
+                        candidates = [c for c in added_by_struct.get(st, []) if c not in matched_added]
+                        if len(candidates) == 1:
+                            matched_added.add(candidates[0])
+                            paired_renames.append((sig, candidates[0]))
+                            continue
+                    remaining_removed.append(sig)
+                removed_sigs = remaining_removed
+                added_sigs = [s for s in added_sigs if s not in matched_added]
+
             for sig in removed_sigs:
                 lvl = "breaking" if direction == "request" else "warning"
                 _add_change(
@@ -815,6 +907,20 @@ def _compare_schemas(
                     "variant_added",
                     f"{location} {poly_key} 新增联合变体：{sig}。",
                     location,
+                )
+            for old_sig, new_sig in paired_renames:
+                _compare_schemas(
+                    old_map[old_sig],
+                    new_map[new_sig],
+                    old_root,
+                    new_root,
+                    path,
+                    method,
+                    f"{location}.{poly_key}[{new_sig}]",
+                    direction,
+                    changes,
+                    depth + 1,
+                    visited,
                 )
             for sig in old_sigs:
                 if sig in new_map:
@@ -998,6 +1104,8 @@ def _compare_schemas(
             ("maximum", "lt", "最大值收紧"),
             ("minItems", "gt", "最小元素数收紧"),
             ("maxItems", "lt", "最大元素数收紧"),
+            ("minProperties", "gt", "最小属性数收紧"),
+            ("maxProperties", "lt", "最大属性数收紧"),
         ):
             if key not in old_s and key in new_s and isinstance(new_s[key], (int, float)):
                 _add_change(
@@ -1120,6 +1228,37 @@ def _compare_schemas(
                 f"{location} 请求对象禁止未声明额外字段 (additionalProperties: false)。",
                 location,
             )
+
+    if direction == "response":
+        for key, label in (
+            ("maxLength", "最大长度上限放宽"),
+            ("maximum", "数值上限放宽"),
+            ("maxItems", "最大元素数上限放宽"),
+            ("maxProperties", "最大属性数上限放宽"),
+        ):
+            old_v = old_s.get(key)
+            new_v = new_s.get(key)
+            if isinstance(old_v, (int, float)) and not isinstance(old_v, bool):
+                if key not in new_s:
+                    _add_change(
+                        changes,
+                        "warning",
+                        path,
+                        method,
+                        "constraint_widened",
+                        f"{location} 响应移除上限约束 ({key}: {old_v} -> 无限制)，定长接收方需检查截断风险。",
+                        location,
+                    )
+                elif isinstance(new_v, (int, float)) and not isinstance(new_v, bool) and new_v > old_v:
+                    _add_change(
+                        changes,
+                        "warning",
+                        path,
+                        method,
+                        "constraint_widened",
+                        f"{location} 响应{label} ({key}: {old_v} -> {new_v})，定长接收方需检查截断风险。",
+                        location,
+                    )
 
     # 6. Object properties comparison
     old_props = old_s.get("properties") if isinstance(old_s.get("properties"), dict) else {}
@@ -1299,6 +1438,137 @@ def _param_schema(param: dict[str, Any]) -> Any:
     return {}
 
 
+def _normalize_path_template(path: str) -> str:
+    """Replace OpenAPI path parameter placeholders with '{}' for structural matching."""
+    return re.sub(r"\{[^/}]+\}", "{}", path)
+
+
+def _extract_path_param_names(path: str) -> list[str]:
+    """Return ordered placeholder names in an OpenAPI path template."""
+    return re.findall(r"\{([^/}]+)\}", path)
+
+
+def _normalize_security_options(raw_security: Any) -> list[dict[str, frozenset[str]]]:
+    """Normalize OpenAPI security requirement objects into a list of scheme->scopes dicts."""
+    if not isinstance(raw_security, list):
+        return []
+    options: list[dict[str, frozenset[str]]] = []
+    for entry in raw_security:
+        if isinstance(entry, dict) and entry:
+            norm = {
+                str(scheme): frozenset(str(s) for s in (scopes or []))
+                for scheme, scopes in entry.items()
+            }
+            if norm not in options:
+                options.append(norm)
+    return options
+
+
+def _format_security_option(opt: dict[str, frozenset[str]]) -> str:
+    parts = []
+    for scheme in sorted(opt):
+        scopes = sorted(opt[scheme])
+        parts.append(f"{scheme}[{', '.join(scopes)}]" if scopes else scheme)
+    return " + ".join(parts)
+
+
+def _compare_security(
+    old_op: dict[str, Any],
+    new_op: dict[str, Any],
+    old_root: dict[str, Any],
+    new_root: dict[str, Any],
+    path: str,
+    method: str,
+    changes: list[dict[str, Any]],
+) -> None:
+    """Compare effective OpenAPI security requirements (operation overrides top-level)."""
+    old_raw = old_op["security"] if "security" in old_op else old_root.get("security")
+    new_raw = new_op["security"] if "security" in new_op else new_root.get("security")
+
+    old_opts = _normalize_security_options(old_raw)
+    new_opts = _normalize_security_options(new_raw)
+
+    if not old_opts and not new_opts:
+        return
+    if not old_opts and new_opts:
+        desc = " 或 ".join(_format_security_option(o) for o in new_opts)
+        _add_change(
+            changes,
+            "breaking",
+            path,
+            method,
+            "security_requirement_added",
+            f"端点新增鉴权要求：{desc}。",
+            "security",
+        )
+        return
+    if old_opts and not new_opts:
+        _add_change(
+            changes,
+            "safe",
+            path,
+            method,
+            "security_requirement_removed",
+            "端点取消鉴权要求（允许匿名访问）。",
+            "security",
+        )
+        return
+
+    broken_count = 0
+    for old_opt in old_opts:
+        satisfied = any(
+            set(new_opt.keys()).issubset(set(old_opt.keys()))
+            and all(new_opt[s].issubset(old_opt[s]) for s in new_opt)
+            for new_opt in new_opts
+        )
+        if satisfied:
+            continue
+        broken_count += 1
+        same_scheme_narrowed = any(
+            set(new_opt.keys()) == set(old_opt.keys())
+            and any(not new_opt[s].issubset(old_opt[s]) for s in new_opt)
+            for new_opt in new_opts
+        )
+        if same_scheme_narrowed:
+            _add_change(
+                changes,
+                "breaking",
+                path,
+                method,
+                "security_scope_narrowed",
+                f"端点鉴权权限收紧（原方案 {_format_security_option(old_opt)} 需要更多 Scope）。",
+                "security",
+            )
+        else:
+            _add_change(
+                changes,
+                "breaking",
+                path,
+                method,
+                "security_scheme_removed",
+                f"端点不再支持原鉴权方案：{_format_security_option(old_opt)}。",
+                "security",
+            )
+
+    if broken_count == 0:
+        for new_opt in new_opts:
+            already_covered = any(
+                set(new_opt.keys()).issubset(set(old_opt.keys()))
+                and all(new_opt[s].issubset(old_opt[s]) for s in new_opt)
+                for old_opt in old_opts
+            )
+            if not already_covered:
+                _add_change(
+                    changes,
+                    "safe",
+                    path,
+                    method,
+                    "security_option_added",
+                    f"端点新增可选鉴权方案：{_format_security_option(new_opt)}。",
+                    "security",
+                )
+
+
 def _compare_operations(
     path: str,
     method: str,
@@ -1309,8 +1579,9 @@ def _compare_operations(
     old_root: dict[str, Any],
     new_root: dict[str, Any],
     changes: list[dict[str, Any]],
+    renamed_path_params: dict[str, str] | None = None,
 ) -> None:
-    """Compare parameters, requestBody, and responses for a single HTTP operation."""
+    """Compare security, parameters, requestBody, and responses for a single HTTP operation."""
     if not old_op.get("deprecated") and new_op.get("deprecated") is True:
         _add_change(
             changes,
@@ -1322,11 +1593,35 @@ def _compare_operations(
             f"{method} {path}",
         )
 
+    _compare_security(old_op, new_op, old_root, new_root, path, method, changes)
+
     # 1. Parameters
     old_params = _extract_parameters(old_path_item, old_op, old_root)
     new_params = _extract_parameters(new_path_item, new_op, new_root)
+    handled_keys: set[tuple[str, str]] = set()
+
+    if renamed_path_params:
+        for old_name, new_name in renamed_path_params.items():
+            old_key = ("path", old_name)
+            new_key = ("path", new_name)
+            if old_key in old_params and new_key in new_params:
+                handled_keys.add(old_key)
+                handled_keys.add(new_key)
+                _compare_schemas(
+                    _param_schema(old_params[old_key]),
+                    _param_schema(new_params[new_key]),
+                    old_root,
+                    new_root,
+                    path,
+                    method,
+                    f"param.path.{new_name}",
+                    "request",
+                    changes,
+                )
 
     for key in sorted(set(old_params) | set(new_params)):
+        if key in handled_keys:
+            continue
         p_in, p_name = key
         loc = f"param.{p_in}.{p_name}"
         if key not in old_params:
@@ -1596,6 +1891,103 @@ def _compare_operations(
         )
 
 
+def _compare_response_headers(
+    old_r: dict[str, Any],
+    new_r: dict[str, Any],
+    old_root: dict[str, Any],
+    new_root: dict[str, Any],
+    path: str,
+    method: str,
+    code: str,
+    changes: list[dict[str, Any]],
+) -> None:
+    """Compare OpenAPI response headers case-insensitively (ignoring Content-Type per spec)."""
+    raw_old = old_r.get("headers") or {}
+    raw_new = new_r.get("headers") or {}
+    if not isinstance(raw_old, dict) and not isinstance(raw_new, dict):
+        return
+
+    old_map: dict[str, tuple[str, dict[str, Any]]] = {}
+    if isinstance(raw_old, dict):
+        for k, v in raw_old.items():
+            if str(k).lower() == "content-type":
+                continue
+            resolved = resolve_ref(v, old_root)
+            if isinstance(resolved, dict):
+                old_map[str(k).lower()] = (str(k), resolved)
+
+    new_map: dict[str, tuple[str, dict[str, Any]]] = {}
+    if isinstance(raw_new, dict):
+        for k, v in raw_new.items():
+            if str(k).lower() == "content-type":
+                continue
+            resolved = resolve_ref(v, new_root)
+            if isinstance(resolved, dict):
+                new_map[str(k).lower()] = (str(k), resolved)
+
+    for lk in sorted(set(old_map) | set(new_map)):
+        if lk not in new_map:
+            disp_name, old_h = old_map[lk]
+            loc = f"response.{code}.header.{disp_name}"
+            lvl = "breaking" if (old_h.get("required") or code.startswith("2")) else "warning"
+            _add_change(
+                changes,
+                lvl,
+                path,
+                method,
+                "header_removed",
+                f"响应 {code} 移除响应头 {disp_name}。",
+                loc,
+            )
+        elif lk not in old_map:
+            disp_name, _ = new_map[lk]
+            loc = f"response.{code}.header.{disp_name}"
+            _add_change(
+                changes,
+                "safe",
+                path,
+                method,
+                "header_added",
+                f"响应 {code} 新增响应头 {disp_name}。",
+                loc,
+            )
+        else:
+            _, old_h = old_map[lk]
+            disp_name, new_h = new_map[lk]
+            loc = f"response.{code}.header.{disp_name}"
+            if old_h.get("required") and not new_h.get("required"):
+                _add_change(
+                    changes,
+                    "breaking",
+                    path,
+                    method,
+                    "field_became_optional",
+                    f"响应头 {disp_name} ({code}) 由必填降级为可选。",
+                    loc,
+                )
+            elif not old_h.get("deprecated") and new_h.get("deprecated") is True:
+                _add_change(
+                    changes,
+                    "warning",
+                    path,
+                    method,
+                    "deprecated_added",
+                    f"响应头 {disp_name} ({code}) 已标记为 deprecated。",
+                    loc,
+                )
+            _compare_schemas(
+                old_h.get("schema", {}),
+                new_h.get("schema", {}),
+                old_root,
+                new_root,
+                path,
+                method,
+                loc,
+                "response",
+                changes,
+            )
+
+
 def _compare_response_content(
     old_r: Any,
     new_r: Any,
@@ -1608,6 +2000,7 @@ def _compare_response_content(
 ) -> None:
     if not isinstance(old_r, dict) or not isinstance(new_r, dict):
         return
+    _compare_response_headers(old_r, new_r, old_root, new_root, path, method, code, changes)
     old_content = old_r.get("content") or {}
     new_content = new_r.get("content") or {}
     for mt in sorted(set(old_content) | set(new_content)):
@@ -1700,32 +2093,69 @@ def compute_diff(
 
     is_standalone = bool(old_doc.get("_is_standalone_schema") or new_doc.get("_is_standalone_schema"))
 
-    for path in sorted(set(old_paths) | set(new_paths)):
-        if path not in new_paths:
+    exact_paths = sorted(set(old_paths) & set(new_paths))
+    old_only = sorted(set(old_paths) - set(new_paths))
+    new_only = sorted(set(new_paths) - set(old_paths))
+
+    # Pair paths whose templates differ only in {paramName} placeholders (unique 1-to-1 match)
+    old_by_tpl: dict[str, list[str]] = {}
+    for p in old_only:
+        old_by_tpl.setdefault(_normalize_path_template(p), []).append(p)
+    new_by_tpl: dict[str, list[str]] = {}
+    for p in new_only:
+        new_by_tpl.setdefault(_normalize_path_template(p), []).append(p)
+
+    paired_paths: list[tuple[str, str, dict[str, str] | None]] = [(p, p, None) for p in exact_paths]
+    matched_old: set[str] = set()
+    matched_new: set[str] = set()
+
+    for tpl, o_list in old_by_tpl.items():
+        n_list = new_by_tpl.get(tpl, [])
+        if "{}" in tpl and len(o_list) == 1 and len(n_list) == 1:
+            op_path, np_path = o_list[0], n_list[0]
+            matched_old.add(op_path)
+            matched_new.add(np_path)
+            old_names = _extract_path_param_names(op_path)
+            new_names = _extract_path_param_names(np_path)
+            param_map = {
+                on: nn for on, nn in zip(old_names, new_names) if on != nn
+            }
             _add_change(
                 changes,
                 "breaking",
-                path,
+                np_path,
                 "ALL",
-                "path_removed",
-                f"路径 {path} 已从新版契约中完全删除。",
-                path,
+                "path_param_renamed",
+                f"路径参数模板由 {op_path} 重命名为 {np_path}。",
+                np_path,
             )
-            continue
-        if path not in old_paths:
-            _add_change(
-                changes,
-                "safe",
-                path,
-                "ALL",
-                "path_added",
-                f"新增端点路径 {path}。",
-                path,
-            )
-            continue
+            paired_paths.append((op_path, np_path, param_map or None))
 
-        old_item = resolve_ref(old_paths[path] or {}, old_doc)
-        new_item = resolve_ref(new_paths[path] or {}, new_doc)
+    for path in sorted(p for p in old_only if p not in matched_old):
+        _add_change(
+            changes,
+            "breaking",
+            path,
+            "ALL",
+            "path_removed",
+            f"路径 {path} 已从新版契约中完全删除。",
+            path,
+        )
+
+    for path in sorted(p for p in new_only if p not in matched_new):
+        _add_change(
+            changes,
+            "safe",
+            path,
+            "ALL",
+            "path_added",
+            f"新增端点路径 {path}。",
+            path,
+        )
+
+    for old_path_key, new_path_key, renamed_params in sorted(paired_paths, key=lambda x: x[1]):
+        old_item = resolve_ref(old_paths[old_path_key] or {}, old_doc)
+        new_item = resolve_ref(new_paths[new_path_key] or {}, new_doc)
         old_methods = {m for m in HTTP_METHODS if m in old_item}
         new_methods = {m for m in HTTP_METHODS if m in new_item}
 
@@ -1735,25 +2165,25 @@ def compute_diff(
                 _add_change(
                     changes,
                     "breaking",
-                    path,
+                    new_path_key,
                     method_label,
                     "method_removed",
-                    f"端点 {method_label} {path} 已移除。",
-                    f"{method_label} {path}",
+                    f"端点 {method_label} {new_path_key} 已移除。",
+                    f"{method_label} {new_path_key}",
                 )
             elif m not in old_methods:
                 _add_change(
                     changes,
                     "safe",
-                    path,
+                    new_path_key,
                     method_label,
                     "method_added",
-                    f"端点 {path} 新增 {method_label} 方法。",
-                    f"{method_label} {path}",
+                    f"端点 {new_path_key} 新增 {method_label} 方法。",
+                    f"{method_label} {new_path_key}",
                 )
             else:
                 _compare_operations(
-                    path,
+                    new_path_key,
                     method_label,
                     old_item,
                     new_item,
@@ -1762,6 +2192,7 @@ def compute_diff(
                     old_doc,
                     new_doc,
                     changes,
+                    renamed_path_params=renamed_params,
                 )
 
     # Sort breaking first, then warning, then safe

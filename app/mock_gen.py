@@ -108,6 +108,8 @@ def generate_schema_sample(
     prop_name: str = "root",
     depth: int = 0,
     seen_refs: frozenset[str] | None = None,
+    direction: str = "response",
+    variant_index: int = 0,
 ) -> Any:
     """Recursively generate a deterministic JSON sample matching the given schema."""
     if depth > 6 or not isinstance(raw_schema, dict):
@@ -129,12 +131,14 @@ def generate_schema_sample(
     if "default" in schema:
         return schema["default"]
     if isinstance(schema.get("enum"), list) and schema["enum"]:
-        return schema["enum"][0]
+        return schema["enum"][variant_index % len(schema["enum"])]
 
     for poly_key in ("oneOf", "anyOf"):
         variants = schema.get(poly_key)
         if isinstance(variants, list) and variants:
-            return generate_schema_sample(variants[0], root_doc, prop_name, depth + 1, visited)
+            return generate_schema_sample(
+                variants[0], root_doc, prop_name, depth + 1, visited, direction, variant_index
+            )
 
     raw_type = schema.get("type")
     if isinstance(raw_type, list):
@@ -152,32 +156,63 @@ def generate_schema_sample(
     if primary_type == "object":
         props = schema.get("properties")
         if not isinstance(props, dict) or not props:
+            add_props = schema.get("additionalProperties")
+            if isinstance(add_props, dict):
+                count = max(1, min(2, int(schema.get("minProperties") or 1)))
+                return {
+                    f"key_{i + 1}": generate_schema_sample(
+                        add_props, root_doc, f"{prop_name}_val", depth + 1, visited, direction, i
+                    )
+                    for i in range(count)
+                }
             return {"key": "value"}
         result: dict[str, Any] = {}
         for k, sub in props.items():
             resolved_sub = _merge_all_of(sub, root_doc, frozenset()) if isinstance(sub, dict) else {}
-            if resolved_sub.get("writeOnly") is True:
+            if direction == "response" and resolved_sub.get("writeOnly") is True:
                 continue
-            result[k] = generate_schema_sample(sub, root_doc, k, depth + 1, visited)
+            if direction == "request" and resolved_sub.get("readOnly") is True:
+                continue
+            result[k] = generate_schema_sample(sub, root_doc, k, depth + 1, visited, direction)
         return result
 
     if primary_type == "array":
         items = schema.get("items") or {"type": "string"}
         count = max(1, min(2, int(schema.get("minItems") or 1)))
-        return [
-            generate_schema_sample(items, root_doc, prop_name, depth + 1, visited)
-            for _ in range(count)
-        ]
+        unique = bool(schema.get("uniqueItems"))
+        arr = []
+        for i in range(count):
+            sample_item = generate_schema_sample(
+                items,
+                root_doc,
+                prop_name,
+                depth + 1,
+                visited,
+                direction,
+                variant_index=i if unique else 0,
+            )
+            if unique and i > 0 and sample_item in arr:
+                if isinstance(sample_item, str):
+                    sample_item = f"{sample_item}_{i + 1}"
+                elif isinstance(sample_item, (int, float)) and not isinstance(sample_item, bool):
+                    sample_item = sample_item + i
+            arr.append(sample_item)
+        return arr
 
     if primary_type == "integer":
-        return _sample_number(prop_name, schema, is_int=True)
+        val = _sample_number(prop_name, schema, is_int=True)
+        return val + variant_index if variant_index and "maximum" not in schema else val
     if primary_type == "number":
-        return _sample_number(prop_name, schema, is_int=False)
+        val = _sample_number(prop_name, schema, is_int=False)
+        return round(val + variant_index, 2) if variant_index and "maximum" not in schema else val
     if primary_type == "boolean":
-        return True
+        return True if variant_index % 2 == 0 else False
     if primary_type == "null":
         return None
-    return _sample_string(prop_name, schema)
+    base_str = _sample_string(prop_name, schema)
+    if variant_index > 0 and "format" not in schema and "maxLength" not in schema:
+        return f"{base_str}_{variant_index + 1}"
+    return base_str
 
 
 def _pick_success_response(responses: dict[str, Any], root_doc: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
@@ -209,8 +244,49 @@ def _pick_media_entry(content: dict[str, Any]) -> tuple[str, dict[str, Any] | No
     return str(first_mt), val if isinstance(val, dict) else None
 
 
+def _extract_media_sample(
+    media: dict[str, Any] | None,
+    root_doc: dict[str, Any],
+    direction: str = "response",
+) -> tuple[bool, Any]:
+    """Extract or synthesize a sample payload from an OpenAPI Media Type object."""
+    if not isinstance(media, dict):
+        return False, None
+    if "schema" in media:
+        return True, generate_schema_sample(media["schema"], root_doc, prop_name="root", direction=direction)
+    if "example" in media:
+        return True, media["example"]
+    if isinstance(media.get("examples"), dict) and media["examples"]:
+        first_ex = next(iter(media["examples"].values()))
+        if isinstance(first_ex, dict) and "value" in first_ex:
+            return True, first_ex["value"]
+        return True, first_ex
+    return False, None
+
+
+def _synthesize_response_headers(resp_obj: dict[str, Any], root_doc: dict[str, Any]) -> dict[str, Any]:
+    """Generate sample values for declared OpenAPI response headers."""
+    raw_headers = resp_obj.get("headers")
+    if not isinstance(raw_headers, dict) or not raw_headers:
+        return {}
+    out: dict[str, Any] = {}
+    for hdr_name, hdr_raw in raw_headers.items():
+        if str(hdr_name).lower() == "content-type":
+            continue
+        hdr_obj = resolve_ref(hdr_raw, root_doc)
+        if not isinstance(hdr_obj, dict):
+            continue
+        if "example" in hdr_obj:
+            out[str(hdr_name)] = hdr_obj["example"]
+        elif isinstance(hdr_obj.get("schema"), dict):
+            out[str(hdr_name)] = generate_schema_sample(
+                hdr_obj["schema"], root_doc, prop_name=str(hdr_name), direction="response"
+            )
+    return out
+
+
 def generate_mock_responses(new_doc: dict[str, Any]) -> dict[str, Any]:
-    """Generate mock JSON responses for all endpoints in the new OpenAPI spec."""
+    """Generate mock JSON responses (and optional headers/request payloads) for all endpoints."""
     paths = new_doc.get("paths") or {}
     is_standalone = bool(new_doc.get("_is_standalone_schema"))
     endpoints: dict[str, dict[str, Any]] = {}
@@ -231,21 +307,29 @@ def generate_mock_responses(new_doc: dict[str, Any]) -> dict[str, Any]:
             status_code, resp_obj = picked
             content = resp_obj.get("content") or {}
             media_type, media = _pick_media_entry(content)
-            if isinstance(media, dict) and "schema" in media:
-                body = generate_schema_sample(media["schema"], new_doc, prop_name="root")
-            elif isinstance(media, dict) and "example" in media:
-                body = media["example"]
-            elif isinstance(media, dict) and isinstance(media.get("examples"), dict) and media["examples"]:
-                first_ex = next(iter(media["examples"].values()))
-                if isinstance(first_ex, dict) and "value" in first_ex:
-                    body = first_ex["value"]
-                else:
-                    body = first_ex
-            else:
+            found, body = _extract_media_sample(media, new_doc, direction="response")
+            if not found:
                 body = {"status": "ok"} if status_code != "204" else None
 
+            entry: dict[str, Any] = {
+                "status": status_code,
+                "media_type": media_type,
+                "body": body,
+            }
+            headers = _synthesize_response_headers(resp_obj, new_doc)
+            if headers:
+                entry["headers"] = headers
+
+            rb_obj = resolve_ref(op.get("requestBody"), new_doc) if op.get("requestBody") else None
+            if isinstance(rb_obj, dict) and isinstance(rb_obj.get("content"), dict):
+                req_mt, req_media = _pick_media_entry(rb_obj["content"])
+                req_found, req_body = _extract_media_sample(req_media, new_doc, direction="request")
+                if req_found:
+                    entry["request_media_type"] = req_mt
+                    entry["request_sample"] = req_body
+
             label = "SCHEMA" if is_standalone else f"{method.upper()} {path}"
-            endpoints[label] = {"status": status_code, "media_type": media_type, "body": body}
+            endpoints[label] = entry
             if primary_key is None:
                 primary_key = label
                 primary_sample = body

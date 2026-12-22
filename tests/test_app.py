@@ -745,6 +745,311 @@ class TestExtendedSemanticRules(unittest.TestCase):
         self.assertIn(("breaking", "required_field_added"), kinds)
         self.assertIn(("warning", "deprecated_added"), kinds)
 
+    def test_path_param_rename_preserves_inner_operation_diff(self):
+        old_spec = _make_openapi(
+            {
+                "/orders/{orderId}": {
+                    "get": {
+                        "parameters": [
+                            {"name": "orderId", "in": "path", "required": True, "schema": {"type": "string"}}
+                        ],
+                        "responses": {
+                            "200": {
+                                "description": "ok",
+                                "content": {
+                                    "application/json": {
+                                        "schema": {
+                                            "type": "object",
+                                            "required": ["order_id", "legacy_code"],
+                                            "properties": {
+                                                "order_id": {"type": "string"},
+                                                "legacy_code": {"type": "string"},
+                                            },
+                                        }
+                                    }
+                                },
+                            }
+                        },
+                    }
+                }
+            }
+        )
+        new_spec = _make_openapi(
+            {
+                "/orders/{order_id}": {
+                    "get": {
+                        "parameters": [
+                            {"name": "order_id", "in": "path", "required": True, "schema": {"type": "string"}}
+                        ],
+                        "responses": {
+                            "200": {
+                                "description": "ok",
+                                "content": {
+                                    "application/json": {
+                                        "schema": {
+                                            "type": "object",
+                                            "required": ["order_id"],
+                                            "properties": {"order_id": {"type": "string"}},
+                                        }
+                                    }
+                                },
+                            }
+                        },
+                    }
+                }
+            }
+        )
+        result, _ = compute_diff(old_spec, new_spec, fmt="json")
+        kinds = [c["kind"] for c in result["changes"]]
+        self.assertIn("path_param_renamed", kinds)
+        self.assertIn("required_field_removed", kinds)
+        self.assertNotIn("path_removed", kinds)
+        self.assertNotIn("param_removed", kinds)
+        self.assertNotIn("required_param_added", kinds)
+        self.assertEqual(result["summary"]["breaking"], 2)
+
+    def test_security_requirements_added_removed_and_scope_narrowed(self):
+        old_doc = {
+            "openapi": "3.0.3",
+            "info": {"title": "Sec API", "version": "1.0.0"},
+            "security": [{"OAuth2": ["read"]}],
+            "paths": {
+                "/public": {"get": {"security": [], "responses": {"200": {"description": "ok"}}}},
+                "/reports": {"get": {"responses": {"200": {"description": "ok"}}}},
+                "/multi": {
+                    "get": {
+                        "security": [{"ApiKey": []}, {"OAuth2": ["read"]}],
+                        "responses": {"200": {"description": "ok"}},
+                    }
+                },
+                "/flex": {
+                    "get": {
+                        "security": [{"ApiKey": []}],
+                        "responses": {"200": {"description": "ok"}},
+                    }
+                },
+            },
+        }
+        new_doc = {
+            "openapi": "3.0.3",
+            "info": {"title": "Sec API", "version": "2.0.0"},
+            "security": [{"OAuth2": ["read", "export"]}],
+            "paths": {
+                "/public": {
+                    "get": {
+                        "security": [{"BearerAuth": []}],
+                        "responses": {"200": {"description": "ok"}},
+                    }
+                },
+                "/reports": {"get": {"responses": {"200": {"description": "ok"}}}},
+                "/multi": {
+                    "get": {
+                        "security": [{"OAuth2": ["read"]}],
+                        "responses": {"200": {"description": "ok"}},
+                    }
+                },
+                "/flex": {
+                    "get": {
+                        "security": [{"ApiKey": []}, {"BearerAuth": []}],
+                        "responses": {"200": {"description": "ok"}},
+                    }
+                },
+            },
+        }
+        result, _ = compute_diff(json.dumps(old_doc), json.dumps(new_doc), fmt="json")
+        by_path = {c["path"]: (c["level"], c["kind"]) for c in result["changes"]}
+        self.assertEqual(by_path["/public"], ("breaking", "security_requirement_added"))
+        self.assertEqual(by_path["/reports"], ("breaking", "security_scope_narrowed"))
+        self.assertEqual(by_path["/multi"], ("breaking", "security_scheme_removed"))
+        self.assertEqual(by_path["/flex"], ("safe", "security_option_added"))
+
+    def test_response_headers_and_constraint_widening_and_min_max_properties(self):
+        old_spec = _make_openapi(
+            {
+                "/records": {
+                    "post": {
+                        "requestBody": {
+                            "required": True,
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "minProperties": 1,
+                                        "maxProperties": 5,
+                                        "properties": {"name": {"type": "string"}},
+                                    }
+                                }
+                            },
+                        },
+                        "responses": {
+                            "200": {
+                                "description": "ok",
+                                "headers": {
+                                    "X-RateLimit-Remaining": {"schema": {"type": "integer"}},
+                                    "Content-Type": {"schema": {"type": "string"}},
+                                },
+                                "content": {
+                                    "application/json": {
+                                        "schema": {
+                                            "type": "object",
+                                            "properties": {
+                                                "summary": {"type": "string", "maxLength": 50}
+                                            },
+                                        }
+                                    }
+                                },
+                            }
+                        },
+                    }
+                }
+            }
+        )
+        new_spec = _make_openapi(
+            {
+                "/records": {
+                    "post": {
+                        "requestBody": {
+                            "required": True,
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "minProperties": 2,
+                                        "maxProperties": 3,
+                                        "properties": {"name": {"type": "string"}},
+                                    }
+                                }
+                            },
+                        },
+                        "responses": {
+                            "200": {
+                                "description": "ok",
+                                "headers": {
+                                    "X-Trace-Id": {"schema": {"type": "string", "format": "uuid"}},
+                                },
+                                "content": {
+                                    "application/json": {
+                                        "schema": {
+                                            "type": "object",
+                                            "properties": {
+                                                "summary": {"type": "string", "maxLength": 200}
+                                            },
+                                        }
+                                    }
+                                },
+                            }
+                        },
+                    }
+                }
+            }
+        )
+        result, _ = compute_diff(old_spec, new_spec, fmt="json")
+        kinds = [(c["level"], c["kind"]) for c in result["changes"]]
+        self.assertIn(("breaking", "header_removed"), kinds)
+        self.assertIn(("safe", "header_added"), kinds)
+        self.assertIn(("warning", "constraint_widened"), kinds)
+        self.assertEqual(kinds.count(("breaking", "constraint_narrowed")), 2)
+
+    def test_oneof_ref_rename_equivalence_and_mock_headers_request_unique_items(self):
+        old_spec = _make_openapi(
+            {
+                "/events": {
+                    "post": {
+                        "requestBody": {
+                            "required": True,
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "oneOf": [{"$ref": "#/components/schemas/CardOld"}]
+                                    }
+                                }
+                            },
+                        },
+                        "responses": {"200": {"description": "ok"}},
+                    }
+                }
+            },
+            schemas={
+                "CardOld": {
+                    "type": "object",
+                    "required": ["pan"],
+                    "properties": {"pan": {"type": "string"}},
+                }
+            },
+        )
+        new_spec = _make_openapi(
+            {
+                "/events": {
+                    "post": {
+                        "requestBody": {
+                            "required": True,
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "oneOf": [{"$ref": "#/components/schemas/CardNew"}]
+                                    }
+                                }
+                            },
+                        },
+                        "responses": {
+                            "200": {
+                                "description": "ok",
+                                "headers": {
+                                    "X-Request-Id": {"schema": {"type": "string", "format": "uuid"}}
+                                },
+                                "content": {
+                                    "application/json": {
+                                        "schema": {
+                                            "type": "object",
+                                            "properties": {
+                                                "id": {"type": "string", "readOnly": True},
+                                                "tags": {
+                                                    "type": "array",
+                                                    "minItems": 2,
+                                                    "uniqueItems": True,
+                                                    "items": {"type": "string"},
+                                                },
+                                                "attrs": {
+                                                    "type": "object",
+                                                    "additionalProperties": {"type": "integer"},
+                                                },
+                                            },
+                                        }
+                                    }
+                                },
+                            }
+                        },
+                    }
+                }
+            },
+            schemas={
+                "CardNew": {
+                    "type": "object",
+                    "required": ["pan"],
+                    "properties": {
+                        "pan": {"type": "string"},
+                        "server_id": {"type": "string", "readOnly": True},
+                    },
+                }
+            },
+        )
+        # First verify oneOf structural rename equivalence when CardNew matches CardOld
+        equiv_new = json.loads(new_spec)
+        del equiv_new["components"]["schemas"]["CardNew"]["properties"]["server_id"]
+        equiv_new["paths"]["/events"]["post"]["responses"]["200"] = {"description": "ok"}
+        equiv_res, _ = compute_diff(old_spec, json.dumps(equiv_new), fmt="json")
+        self.assertEqual(equiv_res["summary"]["breaking"], 0)
+        self.assertEqual(equiv_res["summary"]["warning"], 0)
+
+        # Now check enhanced mock generation on full new_spec
+        mock = generate_mock_responses(json.loads(new_spec))
+        ep = mock["endpoints"]["POST /events"]
+        self.assertIn("X-Request-Id", ep["headers"])
+        self.assertEqual(len(set(ep["body"]["tags"])), 2)
+        self.assertIsInstance(ep["body"]["attrs"]["key_1"], int)
+        self.assertIn("pan", ep["request_sample"])
+        self.assertNotIn("server_id", ep["request_sample"])
+
 
 if __name__ == "__main__":
     unittest.main()
