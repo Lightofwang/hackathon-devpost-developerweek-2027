@@ -5,8 +5,9 @@ Run directly:
 
 Measures breaking-change detection precision/recall/F1, warning-change F1,
 false-alarm rate on cosmetic & safe evolutions, direction-aware accuracy,
-SemVer bump accuracy, exact-case match rate, and avg/p95 runtime latency
-on the exact same labeled benchmark of 26 OpenAPI 3.x / JSON Schema contract pairs.
+SemVer bump accuracy, exact-case match rate, macro-category exact rate,
+rename-hint accuracy, and avg/p95 runtime latency
+on the exact same labeled benchmark of 36 OpenAPI 3.x / JSON Schema contract pairs.
 """
 
 from __future__ import annotations
@@ -42,6 +43,7 @@ class BenchmarkCase:
     expected_semver: str
     direction_sensitive: bool
     notes: str
+    expected_renames: tuple[tuple[str, str], ...] = ()
 
 
 def _json_str(obj: dict[str, Any]) -> str:
@@ -49,7 +51,7 @@ def _json_str(obj: dict[str, Any]) -> str:
 
 
 def build_benchmark() -> list[BenchmarkCase]:
-    """Construct 26 deterministic OpenAPI 3.x / JSON Schema v1->v2 benchmark cases."""
+    """Construct 36 deterministic OpenAPI 3.x / JSON Schema v1->v2 benchmark cases."""
     cases: list[BenchmarkCase] = []
 
     # 1-3: Built-in example pairs
@@ -1605,7 +1607,7 @@ paths:
         )
     )
 
-    # 26: Second known limitation probe — JSON Schema conditional if/then/else subschemas
+    # 26: Conditional JSON Schema if/then subschema (now supported!)
     cond_old = _json_str(
         {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -1630,16 +1632,758 @@ paths:
     )
     cases.append(
         BenchmarkCase(
-            case_id="conditional_if_then_else_limitation",
-            category="limitation_probe",
+            case_id="conditional_if_then_request_breaking",
+            category="conditional_schemas",
             old_spec=cond_old,
             new_spec=cond_new,
             fmt="json",
             expected_breaking_kinds=("required_field_added",),
             expected_warning_count=0,
             expected_semver="major",
+            direction_sensitive=True,
+            notes="Standalone JSON Schema if/then adds conditional required postal_code on request.",
+        )
+    )
+
+    # 27: Conditional else branch adds required field on request
+    cond_else_old = _json_str(
+        {
+            "openapi": "3.1.0",
+            "info": {"title": "Shipping", "version": "1.0.0"},
+            "paths": {
+                "/labels": {
+                    "post": {
+                        "requestBody": {
+                            "required": True,
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": {
+                                            "domestic": {"type": "boolean"},
+                                            "customs_id": {"type": "string"},
+                                        },
+                                        "if": {"properties": {"domestic": {"const": True}}},
+                                        "then": {"required": []},
+                                    }
+                                }
+                            },
+                        },
+                        "responses": {"200": {"description": "ok"}},
+                    }
+                }
+            },
+        }
+    )
+    cond_else_new = _json_str(
+        {
+            "openapi": "3.1.0",
+            "info": {"title": "Shipping", "version": "2.0.0"},
+            "paths": {
+                "/labels": {
+                    "post": {
+                        "requestBody": {
+                            "required": True,
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": {
+                                            "domestic": {"type": "boolean"},
+                                            "customs_id": {"type": "string"},
+                                        },
+                                        "if": {"properties": {"domestic": {"const": True}}},
+                                        "then": {"required": []},
+                                        "else": {"required": ["customs_id"]},
+                                    }
+                                }
+                            },
+                        },
+                        "responses": {"200": {"description": "ok"}},
+                    }
+                }
+            },
+        }
+    )
+    cases.append(
+        BenchmarkCase(
+            case_id="conditional_else_branch_breaking",
+            category="conditional_schemas",
+            old_spec=cond_else_old,
+            new_spec=cond_else_new,
+            fmt="json",
+            expected_breaking_kinds=("required_field_added",),
+            expected_warning_count=0,
+            expected_semver="major",
+            direction_sensitive=True,
+            notes="if/else branch newly requires customs_id for non-domestic shipments.",
+        )
+    )
+
+    # 28: dependentRequired added in request & dropped in response (direction-sensitive)
+    dep_req_old = _json_str(
+        {
+            "openapi": "3.1.0",
+            "info": {"title": "Payments", "version": "1.0.0"},
+            "paths": {
+                "/charges": {
+                    "post": {
+                        "requestBody": {
+                            "required": True,
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": {
+                                            "card": {"type": "string"},
+                                            "cvv": {"type": "string"},
+                                        },
+                                    }
+                                }
+                            },
+                        },
+                        "responses": {
+                            "200": {
+                                "description": "ok",
+                                "content": {
+                                    "application/json": {
+                                        "schema": {
+                                            "type": "object",
+                                            "properties": {
+                                                "refund_id": {"type": "string"},
+                                                "refunded_at": {"type": "string"},
+                                            },
+                                            "dependentRequired": {"refund_id": ["refunded_at"]},
+                                        }
+                                    }
+                                },
+                            }
+                        },
+                    }
+                }
+            },
+        }
+    )
+    dep_req_new = _json_str(
+        {
+            "openapi": "3.1.0",
+            "info": {"title": "Payments", "version": "2.0.0"},
+            "paths": {
+                "/charges": {
+                    "post": {
+                        "requestBody": {
+                            "required": True,
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": {
+                                            "card": {"type": "string"},
+                                            "cvv": {"type": "string"},
+                                        },
+                                        "dependentRequired": {"card": ["cvv"]},
+                                    }
+                                }
+                            },
+                        },
+                        "responses": {
+                            "200": {
+                                "description": "ok",
+                                "content": {
+                                    "application/json": {
+                                        "schema": {
+                                            "type": "object",
+                                            "properties": {
+                                                "refund_id": {"type": "string"},
+                                                "refunded_at": {"type": "string"},
+                                            },
+                                        }
+                                    }
+                                },
+                            }
+                        },
+                    }
+                }
+            },
+        }
+    )
+    cases.append(
+        BenchmarkCase(
+            case_id="dependent_required_req_and_resp",
+            category="conditional_schemas",
+            old_spec=dep_req_old,
+            new_spec=dep_req_new,
+            fmt="json",
+            expected_breaking_kinds=("required_field_added", "field_became_optional"),
+            expected_warning_count=0,
+            expected_semver="major",
+            direction_sensitive=True,
+            notes="Request adds dependentRequired card->cvv; response drops guarantee refund_id->refunded_at.",
+        )
+    )
+
+    # 29: Response adds dependentRequired guarantee (safe evolution)
+    dep_safe_old = _json_str(
+        {
+            "openapi": "3.1.0",
+            "info": {"title": "Orders", "version": "1.0.0"},
+            "paths": {
+                "/orders": {
+                    "get": {
+                        "responses": {
+                            "200": {
+                                "description": "ok",
+                                "content": {
+                                    "application/json": {
+                                        "schema": {
+                                            "type": "object",
+                                            "properties": {
+                                                "tracking_no": {"type": "string"},
+                                                "carrier": {"type": "string"},
+                                            },
+                                        }
+                                    }
+                                },
+                            }
+                        }
+                    }
+                }
+            },
+        }
+    )
+    dep_safe_new = _json_str(
+        {
+            "openapi": "3.1.0",
+            "info": {"title": "Orders", "version": "1.1.0"},
+            "paths": {
+                "/orders": {
+                    "get": {
+                        "responses": {
+                            "200": {
+                                "description": "ok",
+                                "content": {
+                                    "application/json": {
+                                        "schema": {
+                                            "type": "object",
+                                            "properties": {
+                                                "tracking_no": {"type": "string"},
+                                                "carrier": {"type": "string"},
+                                            },
+                                            "dependentRequired": {"tracking_no": ["carrier"]},
+                                        }
+                                    }
+                                },
+                            }
+                        }
+                    }
+                }
+            },
+        }
+    )
+    cases.append(
+        BenchmarkCase(
+            case_id="dependent_required_response_added_safe",
+            category="safe_evolution",
+            old_spec=dep_safe_old,
+            new_spec=dep_safe_new,
+            fmt="json",
+            expected_breaking_kinds=(),
+            expected_warning_count=0,
+            expected_semver="minor",
+            direction_sensitive=True,
+            notes="Response newly guarantees carrier whenever tracking_no is present (safe).",
+        )
+    )
+
+    # 30: Query parameter serialization style & explode changed (wire-breaking)
+    ser_old = _json_str(
+        {
+            "openapi": "3.0.3",
+            "info": {"title": "Search", "version": "1.0.0"},
+            "paths": {
+                "/items": {
+                    "get": {
+                        "parameters": [
+                            {
+                                "name": "tag",
+                                "in": "query",
+                                "style": "form",
+                                "explode": True,
+                                "schema": {"type": "array", "items": {"type": "string"}},
+                            }
+                        ],
+                        "responses": {"200": {"description": "ok"}},
+                    }
+                }
+            },
+        }
+    )
+    ser_new = _json_str(
+        {
+            "openapi": "3.0.3",
+            "info": {"title": "Search", "version": "2.0.0"},
+            "paths": {
+                "/items": {
+                    "get": {
+                        "parameters": [
+                            {
+                                "name": "tag",
+                                "in": "query",
+                                "style": "pipeDelimited",
+                                "explode": False,
+                                "schema": {"type": "array", "items": {"type": "string"}},
+                            }
+                        ],
+                        "responses": {"200": {"description": "ok"}},
+                    }
+                }
+            },
+        }
+    )
+    cases.append(
+        BenchmarkCase(
+            case_id="param_serialization_style_explode",
+            category="request_breaking",
+            old_spec=ser_old,
+            new_spec=ser_new,
+            fmt="json",
+            expected_breaking_kinds=("param_serialization_changed",),
+            expected_warning_count=0,
+            expected_semver="major",
             direction_sensitive=False,
-            notes="Known limitation probe: JSON Schema if/then/else conditional requirements are not evaluated.",
+            notes="Query array serialization switches form/explode=true -> pipeDelimited/explode=false.",
+        )
+    )
+
+    # 31: Typed additionalProperties schema narrowed (number -> integer)
+    addp_old = _json_str(
+        {
+            "openapi": "3.0.3",
+            "info": {"title": "Telemetry", "version": "1.0.0"},
+            "paths": {
+                "/metrics": {
+                    "post": {
+                        "requestBody": {
+                            "required": True,
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "additionalProperties": {"type": "number"},
+                                    }
+                                }
+                            },
+                        },
+                        "responses": {"200": {"description": "ok"}},
+                    }
+                }
+            },
+        }
+    )
+    addp_new = _json_str(
+        {
+            "openapi": "3.0.3",
+            "info": {"title": "Telemetry", "version": "2.0.0"},
+            "paths": {
+                "/metrics": {
+                    "post": {
+                        "requestBody": {
+                            "required": True,
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "additionalProperties": {"type": "integer"},
+                                    }
+                                }
+                            },
+                        },
+                        "responses": {"200": {"description": "ok"}},
+                    }
+                }
+            },
+        }
+    )
+    cases.append(
+        BenchmarkCase(
+            case_id="additional_properties_schema_narrowed",
+            category="json_schema_constraints",
+            old_spec=addp_old,
+            new_spec=addp_new,
+            fmt="json",
+            expected_breaking_kinds=("type_narrowed",),
+            expected_warning_count=0,
+            expected_semver="major",
+            direction_sensitive=False,
+            notes="Dictionary additionalProperties value schema narrows from number to integer.",
+        )
+    )
+
+    # 32: Discriminator mapping entry removed in request polymorphism
+    disc_old = _json_str(
+        {
+            "openapi": "3.0.3",
+            "info": {"title": "Events", "version": "1.0.0"},
+            "paths": {
+                "/events": {
+                    "post": {
+                        "requestBody": {
+                            "required": True,
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "discriminator": {
+                                            "propertyName": "kind",
+                                            "mapping": {
+                                                "card": "#/components/schemas/Card",
+                                                "wire": "#/components/schemas/Wire",
+                                            },
+                                        },
+                                    }
+                                }
+                            },
+                        },
+                        "responses": {"200": {"description": "ok"}},
+                    }
+                }
+            },
+        }
+    )
+    disc_new = _json_str(
+        {
+            "openapi": "3.0.3",
+            "info": {"title": "Events", "version": "2.0.0"},
+            "paths": {
+                "/events": {
+                    "post": {
+                        "requestBody": {
+                            "required": True,
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "discriminator": {
+                                            "propertyName": "kind",
+                                            "mapping": {
+                                                "card": "#/components/schemas/Card",
+                                            },
+                                        },
+                                    }
+                                }
+                            },
+                        },
+                        "responses": {"200": {"description": "ok"}},
+                    }
+                }
+            },
+        }
+    )
+    cases.append(
+        BenchmarkCase(
+            case_id="discriminator_mapping_removed",
+            category="polymorphic_breaking",
+            old_spec=disc_old,
+            new_spec=disc_new,
+            fmt="json",
+            expected_breaking_kinds=("variant_removed",),
+            expected_warning_count=0,
+            expected_semver="major",
+            direction_sensitive=False,
+            notes="discriminator.mapping drops 'wire' polymorphic subtype mapping.",
+        )
+    )
+
+    # 33: Nested allOf property merge equivalence (cosmetic noop)
+    nested_allof_old = _json_str(
+        {
+            "openapi": "3.0.3",
+            "info": {"title": "Profiles", "version": "1.0.0"},
+            "paths": {
+                "/profiles": {
+                    "post": {
+                        "requestBody": {
+                            "required": True,
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "allOf": [
+                                            {
+                                                "type": "object",
+                                                "properties": {
+                                                    "meta": {
+                                                        "type": "object",
+                                                        "required": ["tenant"],
+                                                        "properties": {"tenant": {"type": "string"}},
+                                                    }
+                                                },
+                                            },
+                                            {
+                                                "type": "object",
+                                                "properties": {
+                                                    "meta": {
+                                                        "type": "object",
+                                                        "required": ["region"],
+                                                        "properties": {"region": {"type": "string"}},
+                                                    }
+                                                },
+                                            },
+                                        ]
+                                    }
+                                }
+                            },
+                        },
+                        "responses": {"200": {"description": "ok"}},
+                    }
+                }
+            },
+        }
+    )
+    nested_allof_new = _json_str(
+        {
+            "openapi": "3.0.3",
+            "info": {"title": "Profiles", "version": "1.0.1"},
+            "paths": {
+                "/profiles": {
+                    "post": {
+                        "requestBody": {
+                            "required": True,
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": {
+                                            "meta": {
+                                                "type": "object",
+                                                "required": ["tenant", "region"],
+                                                "properties": {
+                                                    "tenant": {"type": "string"},
+                                                    "region": {"type": "string"},
+                                                },
+                                            }
+                                        },
+                                    }
+                                }
+                            },
+                        },
+                        "responses": {"200": {"description": "ok"}},
+                    }
+                }
+            },
+        }
+    )
+    cases.append(
+        BenchmarkCase(
+            case_id="nested_allof_property_merge_equiv",
+            category="cosmetic_noop",
+            old_spec=nested_allof_old,
+            new_spec=nested_allof_new,
+            fmt="json",
+            expected_breaking_kinds=(),
+            expected_warning_count=0,
+            expected_semver="none",
+            direction_sensitive=False,
+            notes="Two allOf branches merge nested meta.properties & meta.required equivalently.",
+        )
+    )
+
+    # 34: camelCase -> snake_case field rename (breaking + rename hint detection)
+    rename_old = _json_str(
+        {
+            "openapi": "3.0.3",
+            "info": {"title": "Members", "version": "1.0.0"},
+            "paths": {
+                "/members": {
+                    "post": {
+                        "requestBody": {
+                            "required": True,
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "required": ["userId"],
+                                        "properties": {"userId": {"type": "string"}},
+                                    }
+                                }
+                            },
+                        },
+                        "responses": {"200": {"description": "ok"}},
+                    }
+                }
+            },
+        }
+    )
+    rename_new = _json_str(
+        {
+            "openapi": "3.0.3",
+            "info": {"title": "Members", "version": "2.0.0"},
+            "paths": {
+                "/members": {
+                    "post": {
+                        "requestBody": {
+                            "required": True,
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "required": ["user_id"],
+                                        "properties": {"user_id": {"type": "string"}},
+                                    }
+                                }
+                            },
+                        },
+                        "responses": {"200": {"description": "ok"}},
+                    }
+                }
+            },
+        }
+    )
+    cases.append(
+        BenchmarkCase(
+            case_id="camel_to_snake_field_rename_breaking",
+            category="rename_detection",
+            old_spec=rename_old,
+            new_spec=rename_new,
+            fmt="json",
+            expected_breaking_kinds=("required_field_added", "required_field_removed"),
+            expected_warning_count=0,
+            expected_semver="major",
+            direction_sensitive=False,
+            notes="Request renames required userId -> user_id (breaking + exact_style rename hint).",
+            expected_renames=(("userId", "user_id"),),
+        )
+    )
+
+    # 35: Known limitation probe — JSON Schema `not` negation constraint
+    not_old = _json_str(
+        {
+            "openapi": "3.1.0",
+            "info": {"title": "Users", "version": "1.0.0"},
+            "paths": {
+                "/users": {
+                    "post": {
+                        "requestBody": {
+                            "required": True,
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": {"username": {"type": "string"}},
+                                    }
+                                }
+                            },
+                        },
+                        "responses": {"200": {"description": "ok"}},
+                    }
+                }
+            },
+        }
+    )
+    not_new = _json_str(
+        {
+            "openapi": "3.1.0",
+            "info": {"title": "Users", "version": "2.0.0"},
+            "paths": {
+                "/users": {
+                    "post": {
+                        "requestBody": {
+                            "required": True,
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": {
+                                            "username": {
+                                                "type": "string",
+                                                "not": {"enum": ["admin", "root"]},
+                                            }
+                                        },
+                                    }
+                                }
+                            },
+                        },
+                        "responses": {"200": {"description": "ok"}},
+                    }
+                }
+            },
+        }
+    )
+    cases.append(
+        BenchmarkCase(
+            case_id="json_schema_not_negation_limitation",
+            category="limitation_probe",
+            old_spec=not_old,
+            new_spec=not_new,
+            fmt="json",
+            expected_breaking_kinds=("constraint_narrowed",),
+            expected_warning_count=0,
+            expected_semver="major",
+            direction_sensitive=False,
+            notes="Known limitation probe: JSON Schema `not` negation constraints are not yet evaluated.",
+        )
+    )
+
+    # 36: Known limitation probe — semantically equivalent regex rewritten syntactically
+    regex_eq_old = _json_str(
+        {
+            "openapi": "3.0.3",
+            "info": {"title": "Tags", "version": "1.0.0"},
+            "paths": {
+                "/tags": {
+                    "post": {
+                        "requestBody": {
+                            "required": True,
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": {"slug": {"type": "string", "pattern": "^[a-z]+$"}},
+                                    }
+                                }
+                            },
+                        },
+                        "responses": {"200": {"description": "ok"}},
+                    }
+                }
+            },
+        }
+    )
+    regex_eq_new = _json_str(
+        {
+            "openapi": "3.0.3",
+            "info": {"title": "Tags", "version": "1.0.1"},
+            "paths": {
+                "/tags": {
+                    "post": {
+                        "requestBody": {
+                            "required": True,
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": {"slug": {"type": "string", "pattern": "^[a-z]{1,}$"}},
+                                    }
+                                }
+                            },
+                        },
+                        "responses": {"200": {"description": "ok"}},
+                    }
+                }
+            },
+        }
+    )
+    cases.append(
+        BenchmarkCase(
+            case_id="regex_semantic_equiv_limitation",
+            category="limitation_probe",
+            old_spec=regex_eq_old,
+            new_spec=regex_eq_new,
+            fmt="json",
+            expected_breaking_kinds=(),
+            expected_warning_count=0,
+            expected_semver="none",
+            direction_sensitive=False,
+            notes="Known limitation probe: literal pattern comparison treats ^[a-z]+$ vs ^[a-z]{1,}$ as narrowed.",
         )
     )
 
@@ -1821,9 +2565,12 @@ def _evaluate_system(
     exact_case_ok = 0
     dir_ok = 0
     dir_total = 0
+    rename_ok = 0
+    rename_total = 0
     cosmetic_fp_cases = 0
     cosmetic_or_safe_total = 0
     has_kind_predictions = False
+    category_stats: dict[str, list[int]] = {}
     times_ms: list[float] = []
     rows: list[dict[str, Any]] = []
 
@@ -1862,13 +2609,24 @@ def _evaluate_system(
         if res["recommended_semver"] == case.expected_semver:
             semver_ok += 1
 
-        if (
+        is_exact = (
             pred_brk == exp_brk
             and pred_warn == exp_warn
             and res["recommended_semver"] == case.expected_semver
             and kinds_match
-        ):
+        )
+        if is_exact:
             exact_case_ok += 1
+
+        cat_entry = category_stats.setdefault(case.category, [0, 0])
+        cat_entry[1] += 1
+        if is_exact:
+            cat_entry[0] += 1
+
+        if case.expected_renames:
+            rename_total += len(case.expected_renames)
+            got_renames = {(r["from"], r["to"]) for r in res.get("detected_renames", [])}
+            rename_ok += sum(1 for pair in case.expected_renames if pair in got_renames)
 
         if case.direction_sensitive:
             dir_total += 1
@@ -1926,6 +2684,12 @@ def _evaluate_system(
         "semver_accuracy_pct": round(semver_ok / len(cases) * 100, 1),
         "exact_case_correct": exact_case_ok,
         "exact_case_pct": round(exact_case_ok / len(cases) * 100, 1),
+        "macro_category_exact_pct": round(
+            (sum(ok / tot for ok, tot in category_stats.values()) / len(category_stats)) * 100,
+            1,
+        ) if category_stats else 0.0,
+        "rename_correct": rename_ok,
+        "rename_total": rename_total,
         "avg_latency_ms": round(sum(times_ms) / len(times_ms), 3),
         "p95_latency_ms": round(sorted_times[p95_idx], 3),
     }
@@ -1950,6 +2714,7 @@ def run_experiment() -> dict[str, Any]:
             "warning_count": res["summary"]["warning"],
             "recommended_semver": res["recommended_semver"],
             "risk_score": res["risk_score"],
+            "detected_renames": res.get("impact", {}).get("detected_renames", []),
         }
 
     cd_metrics, cd_rows = _evaluate_system(cases, _cd_runner)
@@ -2010,8 +2775,11 @@ if __name__ == "__main__":
             f"| Dir-Aware: {m['direction_aware_pct']}% ({m['direction_aware_correct']}/{ds}) "
             f"| SemVer: {m['semver_accuracy_pct']}% ({m['semver_correct']}/{n}) "
             f"| Exact-Case: {m['exact_case_pct']}% ({m['exact_case_correct']}/{n}) "
+            f"| Macro-Cat: {m['macro_category_exact_pct']}% "
             f"| Avg/P95: {m['avg_latency_ms']}/{m['p95_latency_ms']} ms"
         )
+    if c["rename_total"]:
+        print(f"Rename-Hint Detection (ContractDiff): {c['rename_correct']}/{c['rename_total']}")
     print("\n--- Per-case breakdown ---")
     for row in report["cases"]:
         print(
