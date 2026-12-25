@@ -68,6 +68,7 @@
 
     // Results header & subnav
     resultsSpecTitle: document.getElementById("results-spec-title"),
+    resultsImpactMeta: document.getElementById("results-impact-meta"),
     resultsCopyAlert: document.getElementById("results-copy-alert"),
     riskBadge: document.getElementById("risk-badge"),
     riskScore: document.getElementById("risk-score"),
@@ -89,6 +90,7 @@
     tabCountMock: document.getElementById("tab-count-mock"),
 
     // Results panels
+    endpointImpactStrip: document.getElementById("endpoint-impact-strip"),
     changesContainer: document.getElementById("changes-container"),
     changeFilterTabs: Array.from(document.querySelectorAll(".change-filter-tab")),
     changeSearch: document.getElementById("change-search"),
@@ -393,6 +395,14 @@
     els.tabCountChanges.textContent = "0";
     els.tabCountMigration.textContent = "0/0";
     els.tabCountMock.textContent = "0";
+    if (els.resultsImpactMeta) {
+      els.resultsImpactMeta.classList.add("hidden");
+      els.resultsImpactMeta.textContent = "";
+    }
+    if (els.endpointImpactStrip) {
+      els.endpointImpactStrip.classList.add("hidden");
+      els.endpointImpactStrip.innerHTML = "";
+    }
 
     // Export & mock buttons
     els.btnExportMd.disabled = true;
@@ -484,12 +494,21 @@
     els.overviewCountWarning.textContent = String(warning);
     els.overviewCountSafe.textContent = String(safe);
 
+    const impact = data.impact || {};
+    const epAffected = impact.endpoints_affected ?? 0;
+    const epBreaking = impact.breaking_endpoints ?? 0;
+    const renameCount = (impact.detected_renames || []).length;
+    const impactSuffix =
+      epAffected > 0
+        ? ` 涉及 ${epAffected} 个端点（${epBreaking} 个阻断）${renameCount > 0 ? `，疑似 ${renameCount} 组字段重命名` : ""}。`
+        : "";
+
     if (breaking > 0) {
-      els.overviewVerdictSummary.textContent = `检测到 ${breaking} 项破坏性变更与 ${warning} 项告警，直接发布会导致现有调用方请求失败或解析报错。`;
+      els.overviewVerdictSummary.textContent = `检测到 ${breaking} 项破坏性变更与 ${warning} 项告警，直接发布会导致现有调用方请求失败或解析报错。${impactSuffix}`;
     } else if (warning > 0) {
-      els.overviewVerdictSummary.textContent = `无直接阻断项，但存在 ${warning} 项行为或约束告警，建议通知调用方复核后发版。`;
+      els.overviewVerdictSummary.textContent = `无直接阻断项，但存在 ${warning} 项行为或约束告警，建议通知调用方复核后发版。${impactSuffix}`;
     } else {
-      els.overviewVerdictSummary.textContent = `未发现破坏性变更，所有 ${safe} 项新增与放宽均向后兼容，可按 ${String(semver || "patch").toUpperCase()} 版本发布。`;
+      els.overviewVerdictSummary.textContent = `未发现破坏性变更，所有 ${safe} 项新增与放宽均向后兼容，可按 ${String(semver || "patch").toUpperCase()} 版本发布。${impactSuffix}`;
     }
 
     const priorityOrder = { breaking: 0, warning: 1, safe: 2 };
@@ -530,7 +549,23 @@
     const total = breaking + warning + safe;
     const { title, meta } = getActiveSpecLabels();
 
-    els.resultsSpecTitle.textContent = `${title} · ${meta}`;
+    const impact = data.impact || {};
+    const epAffected = impact.endpoints_affected ?? 0;
+    const epBreaking = impact.breaking_endpoints ?? 0;
+    const renameCount = (impact.detected_renames || []).length;
+    els.resultsSpecTitle.innerHTML = `${escapeHtml(title)} <span class="results-spec-sep">·</span> <span class="mono results-spec-meta">${escapeHtml(meta)}</span>`;
+    if (els.resultsImpactMeta) {
+      if (epAffected > 0) {
+        const parts = [`影响 ${epAffected} 个端点`];
+        if (epBreaking > 0) parts.push(`${epBreaking} 个阻断`);
+        if (renameCount > 0) parts.push(`${renameCount} 组疑似重命名`);
+        els.resultsImpactMeta.textContent = parts.join(" · ");
+        els.resultsImpactMeta.classList.remove("hidden");
+      } else {
+        els.resultsImpactMeta.textContent = "";
+        els.resultsImpactMeta.classList.add("hidden");
+      }
+    }
     els.countBreaking.textContent = String(breaking);
     els.countWarning.textContent = String(warning);
     els.countSafe.textContent = String(safe);
@@ -583,8 +618,58 @@
     renderChanges();
   }
 
+  function renderEndpointImpactStrip() {
+    const strip = els.endpointImpactStrip;
+    if (!strip) return;
+    const endpoints = (state.diffData && state.diffData.impact && state.diffData.impact.endpoints) || [];
+    if (endpoints.length === 0) {
+      strip.classList.add("hidden");
+      strip.innerHTML = "";
+      return;
+    }
+
+    const activeQuery = state.searchQuery.trim().toLowerCase();
+    const labelHtml = `<span class="impact-strip-label">受影响端点</span>`;
+    const chipsHtml = endpoints
+      .map((ep) => {
+        const isActive = activeQuery === String(ep.path || "").toLowerCase();
+        const counts = [];
+        if (ep.breaking > 0) counts.push(`${ep.breaking}B`);
+        if (ep.warning > 0) counts.push(`${ep.warning}W`);
+        if (ep.safe > 0) counts.push(`${ep.safe}S`);
+        return `
+          <button
+            type="button"
+            class="impact-chip impact-${escapeHtml(ep.max_level || "safe")} ${isActive ? "active" : ""}"
+            data-impact-path="${escapeHtml(ep.path)}"
+            title="点击按此路径筛选变更"
+          >
+            <span class="impact-chip-method mono">${escapeHtml(ep.method)}</span>
+            <span class="impact-chip-path mono">${escapeHtml(ep.path)}</span>
+            <span class="impact-chip-counts mono">${escapeHtml(counts.join(" "))}</span>
+          </button>
+        `;
+      })
+      .join("");
+
+    strip.innerHTML = `${labelHtml}<div class="impact-chip-list">${chipsHtml}</div>`;
+    strip.classList.remove("hidden");
+
+    strip.querySelectorAll(".impact-chip").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const targetPath = btn.getAttribute("data-impact-path") || "";
+        const nextQuery =
+          state.searchQuery.trim().toLowerCase() === targetPath.toLowerCase() ? "" : targetPath;
+        state.searchQuery = nextQuery;
+        if (els.changeSearch) els.changeSearch.value = nextQuery;
+        renderChanges();
+      });
+    });
+  }
+
   function renderChanges() {
     if (!state.diffData) return;
+    renderEndpointImpactStrip();
     const allChanges = state.diffData.changes || [];
     const byLevel =
       state.activeFilter === "all"
@@ -618,8 +703,19 @@
     }
 
     els.changesContainer.innerHTML = filtered
-      .map(
-        (ch) => `
+      .map((ch) => {
+        const rename = ch.rename_suggestion;
+        const renameHtml = rename
+          ? `<div class="rename-hint-row">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="17 1 21 5 17 9" />
+                <path d="M3 11V9a4 4 0 0 1 4-4h14" />
+              </svg>
+              <span>疑似字段重命名：<code class="inline-code">${escapeHtml(rename.from)}</code> → <code class="inline-code">${escapeHtml(rename.to)}</code></span>
+              <span class="rename-kind">${rename.match_type === "exact_style" ? "命名风格变更" : "名称高度相似"}</span>
+            </div>`
+          : "";
+        return `
         <article class="change-row">
           <div class="change-meta">
             <span class="level-tag level-${escapeHtml(ch.level)}">${escapeHtml(ch.level)}</span>
@@ -628,9 +724,10 @@
             <span class="kind-tag mono">${escapeHtml(ch.kind)}</span>
           </div>
           <p class="change-detail">${escapeHtml(ch.detail)}</p>
+          ${renameHtml}
         </article>
-      `
-      )
+      `;
+      })
       .join("");
   }
 
@@ -927,6 +1024,14 @@
       lines.push(``);
       d.changes.forEach((ch) => {
         lines.push(`- **[${ch.level.toUpperCase()}]** \`${ch.method} ${ch.path}\` (${ch.kind}) — ${ch.detail}`);
+      });
+    }
+
+    if (d.impact && Array.isArray(d.impact.detected_renames) && d.impact.detected_renames.length) {
+      lines.push(``, `## 疑似字段重命名`, ``);
+      d.impact.detected_renames.forEach((rn) => {
+        const reason = rn.match_type === "exact_style" ? "命名风格变更" : `相似度 ${rn.similarity}`;
+        lines.push(`- \`${rn.method} ${rn.path}\`: \`${rn.from}\` → \`${rn.to}\` (${reason})`);
       });
     }
 

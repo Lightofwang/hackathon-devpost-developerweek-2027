@@ -488,6 +488,7 @@ def _build_migration(
     """Generate actionable migration guidance (client action, compat strategy, semver bump)."""
     target = f"{method} {path}" if method != "SCHEMA" else path
     loc_label = f" ({field_loc})" if field_loc else ""
+    loc_mid = f" ({field_loc}) " if field_loc else " "
 
     if level == "breaking":
         templates = {
@@ -512,8 +513,8 @@ def _build_migration(
                 "服务端可先设为可选并提供安全默认值，待全部客户端发版后再收紧为必填。",
             ),
             "param_became_required": (
-                f"确保传参{loc_label}不为空",
-                f"检查客户端构造 {target} 请求的代码，保证{loc_label}始终携带有效值。",
+                f"确保传参{loc_mid}不为空",
+                f"检查客户端构造 {target} 请求的代码，保证{loc_mid}始终携带有效值。",
                 "短期内在服务端注入兼容默认值并输出告警日志，避免存量调用直接 400。",
             ),
             "param_removed": (
@@ -548,56 +549,56 @@ def _build_migration(
             ),
             "required_field_added": (
                 f"请求体补充必填字段{loc_label}",
-                f"修改客户端 Payload 构造器，为{loc_label}填充合规值后再发送请求。",
+                f"修改客户端 Payload 构造器，为{loc_mid}填充合规值后再发送请求。",
                 "建议服务端先将该字段设为 optional 并提供默认值，或升级路径至 /v2。",
             ),
             "required_field_removed": (
-                f"移除对响应字段{loc_label}的强依赖",
+                f"移除对响应字段{loc_mid}的强依赖",
                 f"更新客户端反序列化与业务逻辑，不再读取已删除的必填字段{loc_label}。",
                 "采用双写/冗余返回策略：保留旧字段一段时间（标记 deprecated），同时返回新字段。",
             ),
             "field_removed": (
-                f"清理已移除字段{loc_label}的引用",
+                f"清理已移除字段{loc_mid}的引用",
                 f"从客户端模型与 UI 绑定中移除{loc_label}，或提供前端兜底回退逻辑。",
                 "服务端保留兼容字段至下个大版本窗口期，并通过契约测试监控消费者使用率。",
             ),
             "field_became_required": (
-                f"确保请求字段{loc_label}必传",
-                f"在客户端表单校验与 DTO 构造阶段强制要求{loc_label}非空。",
+                f"确保请求字段{loc_mid}必传",
+                f"在客户端表单校验与 DTO 构造阶段强制要求{loc_mid}非空。",
                 "服务端在兼容期为缺失该字段的请求填充默认兼容值并记录警告。",
             ),
             "field_became_optional": (
-                f"响应字段{loc_label}需做空值保护",
-                f"客户端读取{loc_label}时改为可空类型（Optional/Nullable），增加缺省分支处理。",
+                f"响应字段{loc_mid}需做空值保护",
+                f"客户端读取{loc_mid}时改为可空类型（Optional/Nullable），增加缺省分支处理。",
                 "若下游强依赖该字段，服务端尽量维持非空保证或给出明确默认值。",
             ),
             "type_changed": (
-                f"重构字段{loc_label}的数据类型解析",
-                f"更新客户端模型定义与序列化逻辑以匹配{loc_label}的新类型。",
+                f"重构字段{loc_mid}的数据类型解析",
+                f"更新客户端模型定义与序列化逻辑以匹配{loc_mid}的新类型。",
                 "避免原地修改字段类型；推荐新增新类型字段（如 amount_cents）并保留旧字段过渡。",
             ),
             "type_narrowed": (
-                f"收窄字段{loc_label}输入范围或精度",
-                f"在客户端校验并转换{loc_label}格式/精度以符合收窄后的类型约束。",
+                f"收窄字段{loc_mid}输入范围或精度",
+                f"在客户端校验并转换{loc_mid}格式/精度以符合收窄后的类型约束。",
                 "服务端兼容期尝试做宽松转换（如 float 转 int 四舍五入或双字段并行）。",
             ),
             "format_narrowed": (
                 f"按新格式约束生成{loc_label}",
-                f"确保客户端传出的{loc_label}严格满足新版 format（如 uuid/date-time）。",
+                f"确保客户端传出的{loc_mid}严格满足新版 format（如 uuid/date-time）。",
                 "服务端兼容期内同时接受旧格式输入并做规范化解析。",
             ),
             "constraint_narrowed": (
-                f"检查{loc_label}边界值校验",
+                f"检查{loc_mid}边界值校验",
                 f"同步更新客户端长度/数值边界校验，防止提交超限数据被服务端拒绝。",
                 "在边界校验收紧前先通过观测日志确认存量流量未超出新阈值。",
             ),
             "nullability_changed": (
-                f"调整{loc_label}可空性处理",
+                f"调整{loc_mid}可空性处理",
                 f"更新客户端空值检查与序列化注解以匹配新版 nullability 语义。",
                 "对外部消费者保留宽松反序列化能力，逐步收敛内部契约。",
             ),
             "variant_removed": (
-                f"更新{loc_label}多态联合分支",
+                f"更新{loc_mid}多态联合分支",
                 f"移除或迁移客户端对已删除 schema 变体的构造/解析代码。",
                 "服务端在兼容期内继续支持已下线变体的反序列化映射。",
             ),

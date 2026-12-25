@@ -182,18 +182,18 @@
             <div class="proof-copy">
               <p class="section-label">本地可复现基准</p>
               <p class="proof-text">
-                基于 <code class="inline-code">experiment.py</code> 在 26 组标注的 OpenAPI 3.x / JSON Schema
+                基于 <code class="inline-code">experiment.py</code> 在 36 组标注的 OpenAPI 3.x / JSON Schema
                 演进用例上与两套基线对比，全程本地 CPU 执行，零外部 API 依赖。
               </p>
             </div>
             <div class="proof-metrics">
               <div class="proof-metric">
-                <span class="proof-value mono">96.3%</span>
+                <span class="proof-value mono">95.9%</span>
                 <span class="proof-label">Breaking F1</span>
               </div>
               <div class="proof-metric">
-                <span class="proof-value mono">0.0%</span>
-                <span class="proof-label">误报率 (0/10)</span>
+                <span class="proof-value mono">7.7%</span>
+                <span class="proof-label">误报率 (1/13)</span>
               </div>
               <div class="proof-metric">
                 <span class="proof-value mono">$0.00</span>
@@ -349,7 +349,10 @@
           <!-- Results Verdict Summary Bar -->
           <div class="results-header">
             <div class="results-title-block">
-              <p class="eyebrow eyebrow-plain mono" id="results-spec-title">Step 2 · Review &amp; Export</p>
+              <div class="results-meta-line">
+                <p class="eyebrow eyebrow-plain" id="results-spec-title">Step 2 · Review &amp; Export</p>
+                <span id="results-impact-meta" class="results-impact-meta hidden"></span>
+              </div>
               <div class="results-verdict-row" aria-live="polite">
                 <div id="risk-badge" class="risk-pill risk-idle">
                   <span class="risk-dot" aria-hidden="true"></span>
@@ -469,6 +472,7 @@
                 />
               </div>
             </div>
+            <div id="endpoint-impact-strip" class="endpoint-impact-strip hidden" aria-label="受影响端点快速筛选"></div>
             <div id="changes-container" class="panel-content">
               <div class="empty-state">
                 <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">

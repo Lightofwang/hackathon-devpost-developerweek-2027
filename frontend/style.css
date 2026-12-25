@@ -1394,7 +1394,33 @@ body {
 }
 
 .results-title-block .eyebrow {
+  margin-bottom: 0;
+}
+
+.results-meta-line {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
   margin-bottom: 10px;
+}
+
+.results-spec-sep {
+  margin: 0 4px;
+  opacity: 0.6;
+}
+
+.results-spec-meta {
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.results-impact-meta {
+  font-size: 0.8125rem;
+  font-weight: 500;
+  color: var(--text-muted);
+  padding-left: 12px;
+  border-left: 1px solid var(--border-strong);
 }
 
 .results-verdict-row {
@@ -1553,6 +1579,99 @@ body {
 .search-input:focus {
   outline: none;
   border-color: var(--accent);
+}
+
+/* Quiet Endpoint Impact Strip (hairline filter chips, zero heavy cards) */
+.endpoint-impact-strip {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 0;
+  margin-bottom: 14px;
+  border-top: 1px solid var(--border-hairline);
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.impact-strip-label {
+  font-size: 0.75rem;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.impact-chip-list {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.impact-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  padding: 0 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  border-left: 3px solid var(--border-strong);
+  background-color: var(--bg-surface);
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-size: 0.8125rem;
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
+}
+
+.impact-chip:hover {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.impact-chip.impact-breaking { border-left-color: var(--danger); }
+.impact-chip.impact-warning { border-left-color: var(--warn); }
+.impact-chip.impact-safe { border-left-color: var(--safe); }
+
+.impact-chip.active {
+  background-color: var(--accent-wash);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.impact-chip-method {
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.impact-chip-path {
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.impact-chip-counts {
+  font-size: 0.75rem;
+  color: var(--text-muted);
+}
+
+.rename-hint-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+  font-size: 0.8125rem;
+  color: var(--accent);
+}
+
+.rename-kind {
+  font-size: 0.75rem;
+  color: var(--text-muted);
+  padding-left: 6px;
+  border-left: 1px solid var(--border-hairline);
 }
 
 /* Semantic Changes List (wide, calm divide-y reading rows) */
@@ -1736,6 +1855,7 @@ body {
   font-size: 0.9375rem;
   line-height: 1.65;
   color: var(--text-secondary);
+  text-wrap: pretty;
 }
 
 /* Mock JSON Viewer */
@@ -1904,6 +2024,11 @@ body {
   }
 
   .metric-item:last-child {
+    padding-left: 0;
+    border-left: none;
+  }
+
+  .results-impact-meta {
     padding-left: 0;
     border-left: none;
   }
