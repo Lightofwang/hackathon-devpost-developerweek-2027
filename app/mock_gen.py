@@ -126,6 +126,8 @@ def generate_schema_sample(
 
     if "example" in schema:
         return schema["example"]
+    if isinstance(schema.get("examples"), list) and schema["examples"]:
+        return schema["examples"][variant_index % len(schema["examples"])]
     if "const" in schema:
         return schema["const"]
     if "default" in schema:
@@ -176,7 +178,15 @@ def generate_schema_sample(
             result[k] = generate_schema_sample(sub, root_doc, k, depth + 1, visited, direction)
         return result
 
-    if primary_type == "array":
+    if primary_type == "array" or isinstance(schema.get("prefixItems"), list):
+        prefix_items = schema.get("prefixItems")
+        if isinstance(prefix_items, list) and prefix_items:
+            return [
+                generate_schema_sample(
+                    item_s, root_doc, f"{prop_name}_{i}", depth + 1, visited, direction, i
+                )
+                for i, item_s in enumerate(prefix_items)
+            ]
         items = schema.get("items") or {"type": "string"}
         count = max(1, min(2, int(schema.get("minItems") or 1)))
         unique = bool(schema.get("uniqueItems"))

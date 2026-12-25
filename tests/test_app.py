@@ -1050,6 +1050,268 @@ class TestExtendedSemanticRules(unittest.TestCase):
         self.assertIn("pan", ep["request_sample"])
         self.assertNotIn("server_id", ep["request_sample"])
 
+    def test_conditional_if_then_else_and_dependent_required(self):
+        old_schema = json.dumps(
+            {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "object",
+                "properties": {
+                    "country": {"type": "string"},
+                    "postal_code": {"type": "string"},
+                    "card_number": {"type": "string"},
+                    "billing_zip": {"type": "string"},
+                },
+            }
+        )
+        new_schema = json.dumps(
+            {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "object",
+                "properties": {
+                    "country": {"type": "string"},
+                    "postal_code": {"type": "string"},
+                    "card_number": {"type": "string"},
+                    "billing_zip": {"type": "string"},
+                },
+                "if": {"properties": {"country": {"const": "US"}}},
+                "then": {"required": ["postal_code"]},
+                "dependentRequired": {"card_number": ["billing_zip"]},
+            }
+        )
+        result, _ = compute_diff(old_schema, new_schema, fmt="json")
+        self.assertEqual(result["summary"]["breaking"], 2)
+        breaking = [c for c in result["changes"] if c["level"] == "breaking"]
+        self.assertTrue(all(c["kind"] == "required_field_added" for c in breaking))
+        details = " ".join(c["detail"] for c in breaking)
+        self.assertIn("postal_code", details)
+        self.assertIn("billing_zip", details)
+        # Standalone schema mirrors the doc to response.200 too, where guaranteeing fields is safe
+        self.assertEqual(result["summary"]["safe"], 2)
+
+        # Response dropping an existing conditional guarantee is breaking
+        resp_old = _make_openapi(
+            {
+                "/addresses": {
+                    "get": {
+                        "responses": {
+                            "200": {
+                                "description": "ok",
+                                "content": {"application/json": {"schema": json.loads(new_schema)}},
+                            }
+                        }
+                    }
+                }
+            }
+        )
+        resp_new = _make_openapi(
+            {
+                "/addresses": {
+                    "get": {
+                        "responses": {
+                            "200": {
+                                "description": "ok",
+                                "content": {"application/json": {"schema": json.loads(old_schema)}},
+                            }
+                        }
+                    }
+                }
+            }
+        )
+        resp_res, _ = compute_diff(resp_old, resp_new, fmt="json")
+        self.assertEqual(resp_res["summary"]["breaking"], 2)
+        self.assertTrue(all(c["kind"] == "field_became_optional" for c in resp_res["changes"]))
+
+    def test_param_serialization_additional_props_schema_and_discriminator(self):
+        old_spec = _make_openapi(
+            {
+                "/search": {
+                    "get": {
+                        "parameters": [
+                            {
+                                "name": "tag",
+                                "in": "query",
+                                "style": "form",
+                                "explode": True,
+                                "schema": {"type": "array", "items": {"type": "string"}},
+                            }
+                        ],
+                        "responses": {"200": {"description": "ok"}},
+                    }
+                },
+                "/events": {
+                    "post": {
+                        "requestBody": {
+                            "required": True,
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "additionalProperties": {"type": "number"},
+                                        "discriminator": {
+                                            "propertyName": "kind",
+                                            "mapping": {
+                                                "card": "#/components/schemas/Card",
+                                                "wire": "#/components/schemas/Wire",
+                                            },
+                                        },
+                                    }
+                                }
+                            },
+                        },
+                        "responses": {"200": {"description": "ok"}},
+                    }
+                },
+            }
+        )
+        new_spec = _make_openapi(
+            {
+                "/search": {
+                    "get": {
+                        "parameters": [
+                            {
+                                "name": "tag",
+                                "in": "query",
+                                "style": "pipeDelimited",
+                                "explode": False,
+                                "schema": {"type": "array", "items": {"type": "string"}},
+                            }
+                        ],
+                        "responses": {"200": {"description": "ok"}},
+                    }
+                },
+                "/events": {
+                    "post": {
+                        "requestBody": {
+                            "required": True,
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "additionalProperties": {"type": "integer"},
+                                        "discriminator": {
+                                            "propertyName": "kind",
+                                            "mapping": {
+                                                "card": "#/components/schemas/Card",
+                                            },
+                                        },
+                                    }
+                                }
+                            },
+                        },
+                        "responses": {"200": {"description": "ok"}},
+                    }
+                },
+            }
+        )
+        result, _ = compute_diff(old_spec, new_spec, fmt="json")
+        kinds = [(c["level"], c["kind"]) for c in result["changes"]]
+        self.assertIn(("breaking", "param_serialization_changed"), kinds)
+        self.assertIn(("breaking", "type_narrowed"), kinds)
+        self.assertIn(("breaking", "variant_removed"), kinds)
+        self.assertEqual(result["impact"]["endpoints_affected"], 2)
+        self.assertEqual(result["impact"]["breaking_endpoints"], 2)
+
+    def test_deep_allof_nested_merge_and_rename_hints_and_oas31_mock(self):
+        old_spec = _make_openapi(
+            {
+                "/profile": {
+                    "post": {
+                        "requestBody": {
+                            "required": True,
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "allOf": [
+                                            {
+                                                "type": "object",
+                                                "properties": {
+                                                    "meta": {
+                                                        "type": "object",
+                                                        "properties": {"userId": {"type": "string"}},
+                                                    }
+                                                },
+                                            },
+                                            {
+                                                "type": "object",
+                                                "properties": {
+                                                    "meta": {
+                                                        "type": "object",
+                                                        "required": ["region"],
+                                                        "properties": {"region": {"type": "string"}},
+                                                    }
+                                                },
+                                            },
+                                        ]
+                                    }
+                                }
+                            },
+                        },
+                        "responses": {"200": {"description": "ok"}},
+                    }
+                }
+            }
+        )
+        new_spec = _make_openapi(
+            {
+                "/profile": {
+                    "post": {
+                        "requestBody": {
+                            "required": True,
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": {
+                                            "meta": {
+                                                "type": "object",
+                                                "required": ["region", "user_id"],
+                                                "properties": {
+                                                    "region": {"type": "string"},
+                                                    "user_id": {"type": "string"},
+                                                },
+                                            }
+                                        },
+                                    }
+                                }
+                            },
+                        },
+                        "responses": {
+                            "200": {
+                                "description": "ok",
+                                "content": {
+                                    "application/json": {
+                                        "schema": {
+                                            "type": "object",
+                                            "properties": {
+                                                "coords": {
+                                                    "type": "array",
+                                                    "prefixItems": [
+                                                        {"type": "number", "examples": [37.77]},
+                                                        {"type": "number", "examples": [-122.41]},
+                                                    ],
+                                                }
+                                            },
+                                        }
+                                    }
+                                },
+                            }
+                        },
+                    }
+                }
+            }
+        )
+        result, new_doc = compute_diff(old_spec, new_spec, fmt="json")
+        # Deep allOf merge preserves meta.userId from branch 1 and meta.region from branch 2
+        self.assertEqual(result["summary"]["breaking"], 1)
+        self.assertEqual(result["summary"]["warning"], 1)
+        self.assertEqual(len(result["impact"]["detected_renames"]), 1)
+        rename = result["impact"]["detected_renames"][0]
+        self.assertEqual(rename["from"], "userId")
+        self.assertEqual(rename["to"], "user_id")
+        self.assertEqual(rename["match_type"], "exact_style")
+        mock = generate_mock_responses(new_doc)
+        self.assertEqual(mock["sample"]["coords"], [37.77, -122.41])
+
 
 if __name__ == "__main__":
     unittest.main()

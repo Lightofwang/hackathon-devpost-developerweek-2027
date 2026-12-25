@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import json
 import re
 from typing import Any
@@ -22,6 +23,7 @@ BREAKING_WEIGHTS = {
     "media_type_removed": 18,
     "header_removed": 15,
     "param_removed": 16,
+    "param_serialization_changed": 15,
     "required_param_added": 16,
     "param_became_required": 16,
     "required_request_body_added": 18,
@@ -57,6 +59,11 @@ _ALLOF_COPY_KEYS = (
     "maxProperties",
     "uniqueItems",
     "additionalProperties",
+    "propertyNames",
+    "prefixItems",
+    "dependentRequired",
+    "dependencies",
+    "discriminator",
     "nullable",
     "items",
     "readOnly",
@@ -390,6 +397,36 @@ def _merge_all_of(
     merged: dict[str, Any] = {k: v for k, v in schema.items() if k != "allOf"}
     merged_props: dict[str, Any] = dict(merged.get("properties") or {})
     merged_required: list[str] = list(merged.get("required") or [])
+    merged_conditionals: list[dict[str, Any]] = list(merged.get("_conditional_rules") or [])
+    if "if" in merged and ("then" in merged or "else" in merged):
+        merged_conditionals.append(
+            {
+                "if": merged["if"],
+                "then": merged.get("then"),
+                "else": merged.get("else"),
+            }
+        )
+
+    def _deep_merge_prop(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+        combined = dict(base)
+        for pk, pv in override.items():
+            if pk == "properties" and isinstance(combined.get("properties"), dict) and isinstance(pv, dict):
+                nested = dict(combined["properties"])
+                for nk, nv in pv.items():
+                    if isinstance(nested.get(nk), dict) and isinstance(nv, dict):
+                        nested[nk] = _deep_merge_prop(nested[nk], nv)
+                    else:
+                        nested[nk] = nv
+                combined["properties"] = nested
+            elif pk == "required" and isinstance(combined.get("required"), list) and isinstance(pv, list):
+                req_union = list(combined["required"])
+                for r in pv:
+                    if r not in req_union:
+                        req_union.append(r)
+                combined["required"] = req_union
+            else:
+                combined[pk] = pv
+        return combined
 
     for sub in schema.get("allOf", []):
         sub_res = _merge_all_of(sub, root_doc, seen)
@@ -398,15 +435,36 @@ def _merge_all_of(
         if isinstance(sub_res.get("properties"), dict):
             for prop_k, prop_v in sub_res["properties"].items():
                 if isinstance(merged_props.get(prop_k), dict) and isinstance(prop_v, dict):
-                    combined = dict(merged_props[prop_k])
-                    combined.update(prop_v)
-                    merged_props[prop_k] = combined
+                    merged_props[prop_k] = _deep_merge_prop(merged_props[prop_k], prop_v)
                 else:
                     merged_props[prop_k] = prop_v
         for req in sub_res.get("required", []) or []:
             if req not in merged_required:
                 merged_required.append(req)
+        if isinstance(sub_res.get("dependentRequired"), dict):
+            dr_merged = dict(merged.get("dependentRequired") or {})
+            for dk, dv in sub_res["dependentRequired"].items():
+                if isinstance(dv, list):
+                    existing = list(dr_merged.get(dk) or [])
+                    for item in dv:
+                        if item not in existing:
+                            existing.append(item)
+                    dr_merged[dk] = existing
+            merged["dependentRequired"] = dr_merged
+        for cond in sub_res.get("_conditional_rules") or []:
+            if cond not in merged_conditionals:
+                merged_conditionals.append(cond)
+        if "if" in sub_res and ("then" in sub_res or "else" in sub_res):
+            cond_entry = {
+                "if": sub_res["if"],
+                "then": sub_res.get("then"),
+                "else": sub_res.get("else"),
+            }
+            if cond_entry not in merged_conditionals:
+                merged_conditionals.append(cond_entry)
         for key in _ALLOF_COPY_KEYS:
+            if key == "dependentRequired":
+                continue
             if key in sub_res and key not in merged:
                 merged[key] = sub_res[key]
 
@@ -414,6 +472,8 @@ def _merge_all_of(
         merged["properties"] = merged_props
     if merged_required:
         merged["required"] = merged_required
+    if merged_conditionals:
+        merged["_conditional_rules"] = merged_conditionals
     return merged
 
 
@@ -460,6 +520,11 @@ def _build_migration(
                 f"移除已删除参数{loc_label}",
                 f"清理客户端向 {target} 发送的废弃参数{loc_label}。",
                 "服务端在过渡期忽略未知参数（避免严格校验拒绝请求），并标注 deprecated。",
+            ),
+            "param_serialization_changed": (
+                f"调整参数序列化格式{loc_label}",
+                f"按新版 style / explode 规则重新序列化 {target} 的参数{loc_label}。",
+                "服务端在过渡期内同时兼容旧版分隔/展开格式解析，避免数组或对象参数报错。",
             ),
             "required_request_body_added": (
                 f"为 {target} 补充请求体",
@@ -691,6 +756,330 @@ def _structural_variant_signature(variant: Any, root_doc: dict[str, Any]) -> str
     if t:
         return f"struct({t})"
     return f"struct({json.dumps(resolved, sort_keys=True, ensure_ascii=False)[:80]})"
+
+
+def _canonical_json(obj: Any) -> str:
+    return json.dumps(obj, sort_keys=True, ensure_ascii=False)
+
+
+def _format_if_condition(if_schema: Any) -> str:
+    if not isinstance(if_schema, dict):
+        return str(if_schema)[:48]
+    props = if_schema.get("properties")
+    if isinstance(props, dict) and props:
+        parts = []
+        for k, v in sorted(props.items()):
+            if isinstance(v, dict):
+                if "const" in v:
+                    parts.append(f"{k}={v['const']!r}")
+                elif isinstance(v.get("enum"), list):
+                    parts.append(f"{k} in {v['enum']}")
+                elif "type" in v:
+                    parts.append(f"{k}:{v['type']}")
+                else:
+                    parts.append(k)
+            else:
+                parts.append(k)
+        return ", ".join(parts)
+    if "required" in if_schema and isinstance(if_schema["required"], list):
+        return f"has({','.join(map(str, if_schema['required']))})"
+    return _canonical_json(if_schema)[:48]
+
+
+def _extract_conditional_rules(schema: dict[str, Any]) -> list[dict[str, Any]]:
+    rules: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+    candidates = list(schema.get("_conditional_rules") or [])
+    if "if" in schema and ("then" in schema or "else" in schema):
+        candidates.append(
+            {"if": schema["if"], "then": schema.get("then"), "else": schema.get("else")}
+        )
+    for item in candidates:
+        if not isinstance(item, dict) or "if" not in item:
+            continue
+        key = _canonical_json(item)
+        if key not in seen_keys:
+            seen_keys.add(key)
+            rules.append(item)
+    return rules
+
+
+def _compare_conditionals(
+    old_s: dict[str, Any],
+    new_s: dict[str, Any],
+    old_root: dict[str, Any],
+    new_root: dict[str, Any],
+    path: str,
+    method: str,
+    location: str,
+    direction: str,
+    changes: list[dict[str, Any]],
+    depth: int,
+    visited: frozenset[tuple[str, str]],
+) -> None:
+    """Compare JSON Schema if/then/else conditional requirements and branch constraints."""
+    old_rules = _extract_conditional_rules(old_s)
+    new_rules = _extract_conditional_rules(new_s)
+    if not old_rules and not new_rules:
+        return
+
+    old_by_if = {_canonical_json(r["if"]): r for r in old_rules}
+    new_by_if = {_canonical_json(r["if"]): r for r in new_rules}
+    old_base_req = set(old_s.get("required") or [])
+    new_base_req = set(new_s.get("required") or [])
+
+    def _check_added_branch(branch_name: str, cond_label: str, branch_raw: Any) -> None:
+        if not isinstance(branch_raw, dict):
+            return
+        branch = _merge_all_of(branch_raw, new_root, frozenset())
+        b_req = [r for r in (branch.get("required") or []) if r not in old_base_req]
+        if direction == "request":
+            for req_field in b_req:
+                _add_change(
+                    changes,
+                    "breaking",
+                    path,
+                    method,
+                    "required_field_added",
+                    f"条件分支 if({cond_label}) -> {branch_name} 新增必填字段 {location}.{req_field}。",
+                    f"{location}.{req_field}",
+                )
+            b_props = branch.get("properties") if isinstance(branch.get("properties"), dict) else {}
+            parent_old_props = old_s.get("properties") if isinstance(old_s.get("properties"), dict) else {}
+            for pk in sorted(b_props):
+                if pk in parent_old_props and isinstance(b_props[pk], dict):
+                    _compare_schemas(
+                        parent_old_props[pk],
+                        b_props[pk],
+                        old_root,
+                        new_root,
+                        path,
+                        method,
+                        f"{location}.{pk}",
+                        direction,
+                        changes,
+                        depth + 1,
+                        visited,
+                    )
+        else:
+            for req_field in b_req:
+                _add_change(
+                    changes,
+                    "safe",
+                    path,
+                    method,
+                    "field_became_required",
+                    f"条件分支 if({cond_label}) -> {branch_name} 保证响应返回 {location}.{req_field}。",
+                    f"{location}.{req_field}",
+                )
+
+    for if_key, new_rule in new_by_if.items():
+        cond_label = _format_if_condition(new_rule["if"])
+        if if_key not in old_by_if:
+            _check_added_branch("then", cond_label, new_rule.get("then"))
+            _check_added_branch("else", cond_label, new_rule.get("else"))
+            continue
+
+        old_rule = old_by_if[if_key]
+        for branch_name in ("then", "else"):
+            old_b_raw = old_rule.get(branch_name)
+            new_b_raw = new_rule.get(branch_name)
+            if not old_b_raw and new_b_raw:
+                _check_added_branch(branch_name, cond_label, new_b_raw)
+            elif old_b_raw and not new_b_raw:
+                old_b = _merge_all_of(old_b_raw, old_root, frozenset())
+                dropped = [r for r in (old_b.get("required") or []) if r not in new_base_req]
+                if direction == "response":
+                    for req_field in dropped:
+                        _add_change(
+                            changes,
+                            "breaking",
+                            path,
+                            method,
+                            "field_became_optional",
+                            f"条件分支 if({cond_label}) -> {branch_name} 移除必返保证 {location}.{req_field}。",
+                            f"{location}.{req_field}",
+                        )
+            elif isinstance(old_b_raw, dict) and isinstance(new_b_raw, dict):
+                old_b = _merge_all_of(old_b_raw, old_root, frozenset())
+                new_b = _merge_all_of(new_b_raw, new_root, frozenset())
+                old_b_req = set(old_b.get("required") or [])
+                new_b_req = set(new_b.get("required") or [])
+                if direction == "request":
+                    for req_field in sorted(new_b_req - old_b_req - old_base_req):
+                        _add_change(
+                            changes,
+                            "breaking",
+                            path,
+                            method,
+                            "required_field_added",
+                            f"条件分支 if({cond_label}) -> {branch_name} 新增必填字段 {location}.{req_field}。",
+                            f"{location}.{req_field}",
+                        )
+                else:
+                    for req_field in sorted(old_b_req - new_b_req - new_base_req):
+                        _add_change(
+                            changes,
+                            "breaking",
+                            path,
+                            method,
+                            "field_became_optional",
+                            f"条件分支 if({cond_label}) -> {branch_name} 取消必返约束 {location}.{req_field}。",
+                            f"{location}.{req_field}",
+                        )
+                if isinstance(old_b.get("properties"), dict) or isinstance(new_b.get("properties"), dict):
+                    _compare_schemas(
+                        old_b,
+                        new_b,
+                        old_root,
+                        new_root,
+                        path,
+                        method,
+                        f"{location}[if({cond_label}).{branch_name}]",
+                        direction,
+                        changes,
+                        depth + 1,
+                        visited,
+                    )
+
+    for if_key, old_rule in old_by_if.items():
+        if if_key in new_by_if:
+            continue
+        cond_label = _format_if_condition(old_rule["if"])
+        if direction == "response":
+            for branch_name in ("then", "else"):
+                old_b_raw = old_rule.get(branch_name)
+                if isinstance(old_b_raw, dict):
+                    old_b = _merge_all_of(old_b_raw, old_root, frozenset())
+                    for req_field in sorted(set(old_b.get("required") or []) - new_base_req):
+                        _add_change(
+                            changes,
+                            "breaking",
+                            path,
+                            method,
+                            "field_became_optional",
+                            f"响应移除条件分支 if({cond_label}) -> {branch_name} 对 {location}.{req_field} 的必返保证。",
+                            f"{location}.{req_field}",
+                        )
+
+
+def _extract_dependent_required(schema: dict[str, Any]) -> dict[str, set[str]]:
+    """Extract Draft 2020-12 dependentRequired and Draft-07 property-list dependencies."""
+    out: dict[str, set[str]] = {}
+    dr = schema.get("dependentRequired")
+    if isinstance(dr, dict):
+        for k, vals in dr.items():
+            if isinstance(vals, list):
+                out.setdefault(str(k), set()).update(str(v) for v in vals)
+    deps = schema.get("dependencies")
+    if isinstance(deps, dict):
+        for k, vals in deps.items():
+            if isinstance(vals, list):
+                out.setdefault(str(k), set()).update(str(v) for v in vals)
+    return out
+
+
+def _compare_dependent_required(
+    old_s: dict[str, Any],
+    new_s: dict[str, Any],
+    path: str,
+    method: str,
+    location: str,
+    direction: str,
+    changes: list[dict[str, Any]],
+) -> None:
+    old_dep = _extract_dependent_required(old_s)
+    new_dep = _extract_dependent_required(new_s)
+    if not old_dep and not new_dep:
+        return
+    old_base_req = set(old_s.get("required") or [])
+    new_base_req = set(new_s.get("required") or [])
+
+    for trigger in sorted(set(old_dep) | set(new_dep)):
+        old_set = old_dep.get(trigger, set())
+        new_set = new_dep.get(trigger, set())
+        if direction == "request":
+            for req_field in sorted(new_set - old_set - old_base_req):
+                _add_change(
+                    changes,
+                    "breaking",
+                    path,
+                    method,
+                    "required_field_added",
+                    f"依赖约束 dependentRequired 要求：当提供 {location}.{trigger} 时，{location}.{req_field} 变为必填。",
+                    f"{location}.{req_field}",
+                )
+            for req_field in sorted(old_set - new_set - new_base_req):
+                _add_change(
+                    changes,
+                    "safe",
+                    path,
+                    method,
+                    "field_became_optional",
+                    f"请求放宽依赖约束：提供 {location}.{trigger} 时不再强制要求 {location}.{req_field}。",
+                    f"{location}.{req_field}",
+                )
+        else:
+            for req_field in sorted(old_set - new_set - new_base_req):
+                _add_change(
+                    changes,
+                    "breaking",
+                    path,
+                    method,
+                    "field_became_optional",
+                    f"响应移除依赖必返约束：返回 {location}.{trigger} 时不再保证包含 {location}.{req_field}。",
+                    f"{location}.{req_field}",
+                )
+            for req_field in sorted(new_set - old_set - old_base_req):
+                _add_change(
+                    changes,
+                    "safe",
+                    path,
+                    method,
+                    "field_became_required",
+                    f"响应新增依赖必返保证：返回 {location}.{trigger} 时将保证包含 {location}.{req_field}。",
+                    f"{location}.{req_field}",
+                )
+
+
+def _compare_discriminator(
+    old_s: dict[str, Any],
+    new_s: dict[str, Any],
+    path: str,
+    method: str,
+    location: str,
+    direction: str,
+    changes: list[dict[str, Any]],
+) -> None:
+    old_d = old_s.get("discriminator")
+    new_d = new_s.get("discriminator")
+    if not isinstance(old_d, dict) and not isinstance(new_d, dict):
+        return
+    old_prop = old_d.get("propertyName") if isinstance(old_d, dict) else None
+    new_prop = new_d.get("propertyName") if isinstance(new_d, dict) else None
+    if old_prop and new_prop and old_prop != new_prop:
+        _add_change(
+            changes,
+            "breaking",
+            path,
+            method,
+            "type_changed",
+            f"{location} discriminator.propertyName 由 {old_prop} 变更为 {new_prop}。",
+            f"{location}.discriminator",
+        )
+    old_map = old_d.get("mapping") if isinstance(old_d, dict) and isinstance(old_d.get("mapping"), dict) else {}
+    new_map = new_d.get("mapping") if isinstance(new_d, dict) and isinstance(new_d.get("mapping"), dict) else {}
+    if old_map:
+        for mk in sorted(set(old_map) - set(new_map)):
+            _add_change(
+                changes,
+                "breaking" if direction == "request" else "warning",
+                path,
+                method,
+                "variant_removed",
+                f"{location} discriminator.mapping 移除多态映射键：{mk}。",
+                f"{location}.discriminator.mapping.{mk}",
+            )
 
 
 def _compare_schemas(
@@ -1229,6 +1618,50 @@ def _compare_schemas(
                 location,
             )
 
+        if isinstance(new_s.get("propertyNames"), dict):
+            old_pn = old_s.get("propertyNames") if isinstance(old_s.get("propertyNames"), dict) else {}
+            _compare_schemas(
+                old_pn,
+                new_s["propertyNames"],
+                old_root,
+                new_root,
+                path,
+                method,
+                f"{location}.<key>",
+                "request",
+                changes,
+                depth + 1,
+                visited,
+            )
+
+    old_add_props = old_s.get("additionalProperties")
+    new_add_props = new_s.get("additionalProperties")
+    if isinstance(new_add_props, dict):
+        if isinstance(old_add_props, dict):
+            _compare_schemas(
+                old_add_props,
+                new_add_props,
+                old_root,
+                new_root,
+                path,
+                method,
+                f"{location}.*",
+                direction,
+                changes,
+                depth + 1,
+                visited,
+            )
+        elif direction == "request" and old_add_props is not False:
+            _add_change(
+                changes,
+                "breaking",
+                path,
+                method,
+                "constraint_narrowed",
+                f"{location} 请求对象额外属性新增类型约束 (additionalProperties schema)。",
+                f"{location}.*",
+            )
+
     if direction == "response":
         for key, label in (
             ("maxLength", "最大长度上限放宽"),
@@ -1396,7 +1829,7 @@ def _compare_schemas(
                     visited,
                 )
 
-    # 7. Array items comparison
+    # 7. Array items & tuple prefixItems comparison
     if "items" in old_s and "items" in new_s:
         _compare_schemas(
             old_s["items"],
@@ -1411,6 +1844,23 @@ def _compare_schemas(
             depth + 1,
             visited,
         )
+
+    # 8. Conditional schemas (if/then/else), dependentRequired & discriminator
+    _compare_conditionals(
+        old_s,
+        new_s,
+        old_root,
+        new_root,
+        path,
+        method,
+        location,
+        direction,
+        changes,
+        depth,
+        visited,
+    )
+    _compare_dependent_required(old_s, new_s, path, method, location, direction, changes)
+    _compare_discriminator(old_s, new_s, path, method, location, direction, changes)
 
 
 def _extract_parameters(
@@ -1691,6 +2141,23 @@ def _compare_operations(
                     f"{p_in} 参数 {p_name} 已标记为 deprecated。",
                     loc,
                 )
+            if p_in in ("query", "header", "path"):
+                default_style = "form" if p_in == "query" else "simple"
+                old_style = op.get("style", default_style)
+                new_style = np.get("style", default_style)
+                default_explode = old_style == "form"
+                old_explode = op.get("explode", default_explode)
+                new_explode = np.get("explode", new_style == "form")
+                if old_style != new_style or old_explode != new_explode:
+                    _add_change(
+                        changes,
+                        "breaking",
+                        path,
+                        method,
+                        "param_serialization_changed",
+                        f"{p_in} 参数 {p_name} 序列化方式变更 (style: {old_style}->{new_style}, explode: {old_explode}->{new_explode})。",
+                        loc,
+                    )
             _compare_schemas(
                 _param_schema(op),
                 _param_schema(np),
@@ -2077,6 +2544,167 @@ def _compute_risk(changes: list[dict[str, Any]]) -> tuple[int, str, dict[str, in
     return risk_score, risk_level, summary, recommended_semver
 
 
+def _normalize_field_name(name: str) -> str:
+    return re.sub(r"[_\-\s]+", "", name).lower()
+
+
+def _extract_field_from_detail(detail: str, kind: str) -> tuple[str, str] | None:
+    """Extract (scope_prefix, field_name) from field-add / field-remove change details."""
+    m = re.search(r"(body|response\.[0-9]+|param\.[a-z]+\.[A-Za-z0-9_\-]+)((?:\.[A-Za-z0-9_\-\[\]]+)+)", detail)
+    if not m:
+        return None
+    full_loc = f"{m.group(1)}{m.group(2)}"
+    if "." not in full_loc:
+        return None
+    scope, leaf = full_loc.rsplit(".", 1)
+    if not leaf or "[" in leaf:
+        return None
+    return scope, leaf
+
+
+def _annotate_field_renames(changes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Pair likely renamed fields within the same (path, method, scope) and attach hints."""
+    removed_entries: list[tuple[dict[str, Any], str, str]] = []
+    added_entries: list[tuple[dict[str, Any], str, str]] = []
+
+    for ch in changes:
+        kind = ch.get("kind", "")
+        if kind in ("field_removed", "required_field_removed"):
+            parsed = _extract_field_from_detail(ch.get("detail", ""), kind)
+            if parsed:
+                removed_entries.append((ch, parsed[0], parsed[1]))
+        elif kind in ("optional_field_added", "required_field_added"):
+            parsed = _extract_field_from_detail(ch.get("detail", ""), kind)
+            if parsed:
+                added_entries.append((ch, parsed[0], parsed[1]))
+
+    detected: list[dict[str, Any]] = []
+    used_added: set[int] = set()
+
+    for rem_ch, rem_scope, rem_leaf in removed_entries:
+        norm_rem = _normalize_field_name(rem_leaf)
+        best_idx = -1
+        best_score = 0.0
+        best_match_type = ""
+        best_leaf = ""
+        for idx, (add_ch, add_scope, add_leaf) in enumerate(added_entries):
+            if idx in used_added:
+                continue
+            if (
+                add_ch.get("path") != rem_ch.get("path")
+                or add_ch.get("method") != rem_ch.get("method")
+                or add_scope != rem_scope
+                or add_leaf == rem_leaf
+            ):
+                continue
+            norm_add = _normalize_field_name(add_leaf)
+            if norm_rem and norm_rem == norm_add:
+                score = 1.0
+                match_type = "exact_style"
+            else:
+                ratio = difflib.SequenceMatcher(None, norm_rem, norm_add).ratio()
+                if ratio < 0.78:
+                    continue
+                score = ratio
+                match_type = "similar_name"
+            if score > best_score:
+                best_score = score
+                best_idx = idx
+                best_match_type = match_type
+                best_leaf = add_leaf
+
+        if best_idx >= 0:
+            used_added.add(best_idx)
+            hint = {
+                "from": rem_leaf,
+                "to": best_leaf,
+                "scope": rem_scope,
+                "match_type": best_match_type,
+                "similarity": round(best_score, 2),
+            }
+            rem_ch["rename_suggestion"] = hint
+            mig = rem_ch.get("migration")
+            if isinstance(mig, dict) and mig.get("client_action"):
+                label = "命名风格疑似变更" if best_match_type == "exact_style" else "字段名称高度相似"
+                mig["client_action"] = (
+                    f"{mig['client_action']}（{label}：可能重命名为 {best_leaf}，请核对后映射。）"
+                )
+            detected.append(
+                {
+                    "path": rem_ch.get("path", ""),
+                    "method": rem_ch.get("method", ""),
+                    **hint,
+                }
+            )
+    return detected
+
+
+def _count_operations(doc: dict[str, Any]) -> int:
+    total = 0
+    paths = doc.get("paths") or {}
+    if isinstance(paths, dict):
+        for path_item in paths.values():
+            if isinstance(path_item, dict):
+                total += sum(1 for m in HTTP_METHODS if m in path_item)
+    return total
+
+
+def _compute_impact_summary(
+    old_doc: dict[str, Any],
+    new_doc: dict[str, Any],
+    changes: list[dict[str, Any]],
+    detected_renames: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Aggregate per-endpoint PR impact, rename hints, and contract inventory counts."""
+    ep_map: dict[tuple[str, str], dict[str, Any]] = {}
+    for ch in changes:
+        key = (ch.get("method", "ALL"), ch.get("path", "/"))
+        if key not in ep_map:
+            ep_map[key] = {
+                "method": key[0],
+                "path": key[1],
+                "breaking": 0,
+                "warning": 0,
+                "safe": 0,
+            }
+        lvl = ch.get("level", "safe")
+        if lvl in ("breaking", "warning", "safe"):
+            ep_map[key][lvl] += 1
+
+    endpoints: list[dict[str, Any]] = []
+    for item in ep_map.values():
+        if item["breaking"] > 0:
+            max_level = "breaking"
+            semver_bump = "major"
+        elif item["warning"] > 0:
+            max_level = "warning"
+            semver_bump = "minor"
+        else:
+            max_level = "safe"
+            semver_bump = "minor"
+        endpoints.append({**item, "max_level": max_level, "semver_bump": semver_bump})
+
+    endpoints.sort(key=lambda e: (-e["breaking"], -e["warning"], -e["safe"], e["path"], e["method"]))
+
+    old_schemas = len(((old_doc.get("components") or {}).get("schemas") or {}))
+    new_schemas = len(((new_doc.get("components") or {}).get("schemas") or {}))
+
+    return {
+        "endpoints_affected": len(endpoints),
+        "breaking_endpoints": sum(1 for e in endpoints if e["breaking"] > 0),
+        "warning_endpoints": sum(1 for e in endpoints if e["breaking"] == 0 and e["warning"] > 0),
+        "safe_endpoints": sum(1 for e in endpoints if e["breaking"] == 0 and e["warning"] == 0 and e["safe"] > 0),
+        "endpoints": endpoints,
+        "detected_renames": detected_renames,
+        "contract_stats": {
+            "old_endpoints": _count_operations(old_doc),
+            "new_endpoints": _count_operations(new_doc),
+            "old_schemas": old_schemas,
+            "new_schemas": new_schemas,
+        },
+    }
+
+
 def compute_diff(
     old_text: str, new_text: str, fmt: str = "auto"
 ) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -2199,6 +2827,8 @@ def compute_diff(
     order = {"breaking": 0, "warning": 1, "safe": 2}
     changes.sort(key=lambda c: (order.get(c["level"], 9), c["path"], c["method"]))
 
+    detected_renames = _annotate_field_renames(changes)
+    impact = _compute_impact_summary(old_doc, new_doc, changes, detected_renames)
     risk_score, risk_level, summary, recommended_semver = _compute_risk(changes)
 
     result = {
@@ -2207,6 +2837,7 @@ def compute_diff(
         "recommended_semver": recommended_semver,
         "detected_formats": {"old": old_fmt, "new": new_fmt},
         "summary": summary,
+        "impact": impact,
         "changes": changes,
     }
     return result, new_doc
