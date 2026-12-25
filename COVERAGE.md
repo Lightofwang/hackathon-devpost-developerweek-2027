@@ -1,7 +1,7 @@
 # Spec Coverage Audit (`COVERAGE.md`)
 
 Audited against `/home/ubuntu/HackathonHub/site/data/specs/devpost-developerweek-2027/spec.md` (and local `SPEC.md`).
-All partial gaps uncovered during the initial audit and subsequent improvement rounds have been verified and covered by unit tests in `tests/test_app.py` (21/21 passing). **Final incomplete items: 0 partial, 0 missing.**
+All partial gaps uncovered during the initial audit and subsequent improvement rounds have been verified and covered by unit tests in `tests/test_app.py` (24/24 passing). **Final incomplete items: 0 partial, 0 missing.**
 
 ## 1. Feature, API & UI Coverage Matrix
 
@@ -88,3 +88,30 @@ Following owner review of the previous dense single-page dark screenshot (`docs/
 ### Verification
 - Full test suite passed (`python3 -m unittest discover -s tests -p "test_*.py" -v`: 21/21 OK).
 - Backend files (`main.py`, `app/`, `tests/`, `experiment.py`) remain untouched.
+
+## 6. Improvement Round Record — 2026-12-25
+
+### Features Added / Expanded
+1. **Conditional Schemas & OpenAPI Wire Contracts (`app/diff_engine.py`)**: Implemented `if`/`then`/`else` conditional requirement & branch diffing (collecting multiple conditional rules inside `allOf`), `dependentRequired` / Draft-07 `dependencies` symmetric request/response checks, `discriminator.propertyName`/`mapping` removal detection, typed `additionalProperties` dict schema recursion, `propertyNames` request narrowing, and query/header/path parameter `style`/`explode` serialization change detection (`param_serialization_changed`).
+2. **Deep `allOf` Merge, Endpoint Impact Aggregation & Rename Hints (`app/diff_engine.py`)**: Fixed shallow nested property overwriting in `_merge_all_of` so duplicate nested `properties` and `required` merge recursively; added `_annotate_field_renames` (`exact_style` camelCase/snake_case matching + conservative `>= 0.78` similarity hints wired into `migration.client_action`) and `_compute_impact_summary` returning top-level `impact` (`endpoints_affected`, `breaking_endpoints`, per-endpoint severity breakdown, `detected_renames`, `contract_stats`).
+3. **OAS 3.1 Mock Edge Cases (`app/mock_gen.py`)**: Added schema-level `examples` list support and `prefixItems` tuple array sample generation.
+4. **Unit Test Coverage (`tests/test_app.py`)**: Added 3 new tests covering `if`/`then`/`else` + `dependentRequired`, `style`/`explode` + `additionalProperties` + `discriminator` + `impact`, and deep `allOf` merge + rename hints + OAS 3.1 `prefixItems`/`examples` mock generation (**21 → 24 tests, 24/24 passing**).
+
+### Controlled Experiment Changes (`experiment.py`)
+- **Dataset & Metric Expansion**: Expanded benchmark from **26 → 36** labeled OpenAPI 3.x / JSON Schema v1→v2 pairs (+10 cases covering `if`/`then`, `if`/`else`, `dependentRequired` req/resp & safe response guarantees, `style`/`explode` serialization, typed `additionalProperties` narrowing, `discriminator.mapping` removal, nested `allOf` property-merge equivalence, camelCase→snake_case field rename detection, and 2 honest limitation probes: `not` negation and regex semantic equivalence). Added **Macro-Category Exact Rate** and **Rename-Hint Detection**.
+- **Before (2026-12-22, 26 pairs) → After (2026-12-25, 36 pairs)**:
+  - **Baseline-1 (Naive+Text)**: Breaking P/R/F1 `56.2%/64.3%/60.0%` → `61.0%/67.6%/64.1%`; Warning F1 `0.0%` → `0.0%`; False-Alarm `90.0% (9/10)` → `84.6% (11/13)`; Dir-Aware `11.1% (1/9)` → `23.1% (3/13)`; SemVer `50.0% (13/26)` → `55.6% (20/36)`; Exact-Case `26.9% (7/26)` → `36.1% (13/36)`; Macro-Category `47.8%`; Avg/P95 Latency `3.461 / 8.648 ms` → `3.273 / 7.043 ms`.
+  - **Baseline-2 (Canonical AST)**: Breaking P/R/F1 `63.2%/85.7%/72.7%` → `65.2%/81.1%/72.3%`; Warning F1 `72.7%` → `72.7%`; False-Alarm `80.0% (8/10)` → `76.9% (10/13)`; Dir-Aware `22.2% (2/9)` → `23.1% (3/13)`; SemVer `57.7% (15/26)` → `58.3% (21/36)`; Exact-Case `46.2% (12/26)` → `47.2% (17/36)`; Macro-Category `51.7%`; Avg/P95 Latency `3.254 / 7.280 ms` → `3.133 / 7.062 ms`.
+  - **ContractDiff (Semantic)**: Breaking P/R/F1 `100.0%/92.9%/96.3%` → `97.2%/94.6%/95.9%` (**Kind-Match F1: `95.9%`**); Warning F1 `100.0%` → `100.0%`; False-Alarm `0.0% (0/10)` → `7.7% (1/13)`; Dir-Aware `100.0% (9/9)` → `100.0% (13/13)`; SemVer `92.3% (24/26)` → `91.7% (33/36)`; Exact-Case `92.3% (24/26)` → `91.7% (33/36)`; Macro-Category `93.3%`; Rename-Hint Detection `1/1`; Avg/P95 Latency `0.763 / 7.256 ms` → `0.606 / 7.165 ms`.
+
+### Failures & Costs Disclosed
+- **Missed Breaking Changes (2/37)**: (1) `external_file_ref_limitation` (`$ref: ./common/address_v2.yaml#/Address`), because external filesystem/HTTP `$ref` fetches remain disabled for offline safety; (2) `json_schema_not_negation_limitation` (`not: {enum: ["admin", "root"]}`), because JSON Schema negation constraints are not yet evaluated. (`conditional_if_then_else_limitation` from 2026-12-22 is now resolved.)
+- **False Positive Disclosed (1/13 non-breaking)**: `regex_semantic_equiv_limitation` (`^[a-z]+$` → `^[a-z]{1,}$`), because literal pattern string comparison does not prove regex AST equivalence.
+- **API & Compute Cost**: **$0.00** external API cost (100% local CPU execution).
+
+### Design & Screenshot Verification Fixes (2026-12-25)
+- Preserved the owner-approved light editorial three-view design (`#overview`, `#workspace`, `#results`, `#results/changes`, `#results/migration`, `#results/mock`) and zero-emoji inline-SVG icon system.
+- **Defect 1 Fixed — Skeleton `docs/screenshot-home.png`**: The previous published screenshot had been captured before async `/api/examples` and `/api/diff` hydrated (`等待对比` / `-- / 100` / grey bars). Re-captured all 6 viewports (`1280x900` across all views + `390x844` mobile) with `--virtual-time-budget=8000` and published the hydrated `88 / 100` verdict sheet to `docs/screenshot-home.png`.
+- **Defect 2 Fixed — Cramped Migration Spacing & Orphan Wrap**: Fixed missing trailing spaces after `(body.amount)` / `(body.idempotency_key)` / `(response.201.amount)` in `_build_migration` (`app/diff_engine.py`) and added `text-wrap: pretty` to `.migration-text`, eliminating the `求。` orphan wrap visible in `results-migration.png`.
+- **Defect 3 Fixed — Monospace Chinese Header Title**: Removed `mono` from `#results-spec-title` so Chinese titles render cleanly in `Outfit` while keeping only spec metadata/version numbers in `JetBrains Mono`; added clean mobile reset for `.results-impact-meta`.
+- **Targeted Feature Surface Additions**: Added a quiet hairline clickable **受影响端点** strip in `#panel-changes`, subtle inline **疑似字段重命名** hint rows (zero emoji, inline SVG arrow), PR Markdown rename section, and updated `#overview` proof-strip metrics (`95.9%` Breaking F1, `7.7%` 误报率 `1/13`, `$0.00` API cost) to match `experiment.py`.
